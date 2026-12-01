@@ -399,10 +399,10 @@ index 2309c29fb6f4..e05a6c6820d4 100644
  
    async handleDeleteEvent() {
 diff --git a/dom/base/Document.cpp b/dom/base/Document.cpp
-index d13fb0ae5bbc..3f662b55d7a3 100644
+index 7e94d5c5ba54..56ad5aa89ba8 100644
 --- a/dom/base/Document.cpp
 +++ b/dom/base/Document.cpp
-@@ -5619,6 +5619,19 @@ bool Document::ExecCommand(const nsAString& aHTMLCommandName, bool aShowUI,
+@@ -5642,6 +5642,19 @@ bool Document::ExecCommand(const nsAString& aHTMLCommandName, bool aShowUI,
      return false;
    }
  
@@ -556,7 +556,7 @@ index 6fff861948ab..a8b139f87c04 100644
    RefPtr<nsGlobalWindowInner> owner = GetOwnerWindow();
    RefPtr<Promise> p = dom::Promise::Create(owner, aRv);
 diff --git a/dom/ipc/ContentParent.cpp b/dom/ipc/ContentParent.cpp
-index 35db7964b92d..3528d7f367db 100644
+index e46f84904f0b..befcfc04728b 100644
 --- a/dom/ipc/ContentParent.cpp
 +++ b/dom/ipc/ContentParent.cpp
 @@ -135,6 +135,8 @@
@@ -908,7 +908,7 @@ index b26c7320937a..d80e74d26d52 100644
        nsTArray<nsCString>&& aTypes,
        const nsIClipboard::ClipboardType& aWhichClipboard,
 diff --git a/dom/ipc/PContent.ipdl b/dom/ipc/PContent.ipdl
-index fba923b55aed..92be80efa696 100644
+index f180d5e91a54..ff7efa855eba 100644
 --- a/dom/ipc/PContent.ipdl
 +++ b/dom/ipc/PContent.ipdl
 @@ -1241,7 +1241,9 @@ parent:
