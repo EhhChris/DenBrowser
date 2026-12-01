@@ -17,6 +17,7 @@ use tracing::{error, info, warn};
 mod attest;
 mod audit;
 mod config;
+mod health;
 mod logging;
 mod machine;
 mod mtls;
@@ -27,6 +28,7 @@ mod upstream_tls;
 use attest::{AttestInputs, BodyBinding, Verifier};
 use audit::{Reason, RequestAudit};
 use config::Config;
+use health::HealthEndpoint;
 use machine::{MachineError, MachineIdentity};
 use mtls::ClientCert;
 use passthrough::BypassPolicy;
@@ -73,9 +75,9 @@ struct Args {
     insecure_upstream: bool,
 
     /// Path to the operational TOML config file (listener, upstream, TLS,
-    /// attestation, rate limiting, mTLS, and proxy bypass). Required: the proxy
-    /// loads this file on startup and exits if it cannot be read or parsed.
-    /// Defaults to `proxy.toml` in the working directory.
+    /// health endpoint, attestation, rate limiting, mTLS, and proxy bypass).
+    /// Required: the proxy loads this file on startup and exits if it cannot
+    /// be read or parsed. Defaults to `proxy.toml` in the working directory.
     #[arg(long, env = "DENBROWSER_CONFIG", default_value = "proxy.toml")]
     config: String,
 }
@@ -577,6 +579,12 @@ fn main() {
         .validate()
         .unwrap_or_else(|e| fatal(format!("invalid proxy config: {e}")));
 
+    let health = HealthEndpoint::from_config(&config.health, &config.proxy.listen)
+        .unwrap_or_else(|e| fatal(format!("invalid health config: {e}")));
+    if health.is_none() {
+        info!("health endpoint disabled");
+    }
+
     let upstream_tls = UpstreamTls::from_config(&config.proxy, args.insecure_upstream)
         .unwrap_or_else(|e| fatal(e));
     if !config.proxy.upstream_ca.is_empty() {
@@ -783,6 +791,11 @@ fn main() {
         config.proxy.listen, config.proxy.upstream
     );
     server.add_service(svc);
+    if let Some(ep) = health {
+        ep.preflight_bind().unwrap_or_else(|e| fatal(e));
+        info!("listening health HTTP on {} ({})", ep.listen(), ep.path());
+        server.add_service(ep.into_service());
+    }
     server.run_forever();
 }
 
