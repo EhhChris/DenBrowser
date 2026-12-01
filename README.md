@@ -72,6 +72,7 @@ DenBrowser/
 │       ├── main.rs             # Pingora-based attestation proxy entrypoint
 │       ├── attest.rs           # ECIES verification + replay cache
 │       ├── audit.rs            # Structured JSON audit records, reasons, severities
+│       ├── health.rs           # Dedicated plain-HTTP health-check listener
 │       ├── logging.rs          # Log subscriber setup + JSON line formatter
 │       ├── config.rs           # Operational TOML config loader
 │       ├── ratelimit.rs        # Per-origin-IP request rate limiting
@@ -379,6 +380,38 @@ tls_key_passphrase_file = "/run/secrets/partner-a-tls-key-passphrase"
 Setting both is a startup error, and so is an encrypted key with neither: the
 proxy names the missing setting rather than stopping at OpenSSL's interactive
 passphrase prompt, which would hang a foreground run and abort a service.
+
+**Health endpoint** (`[health]`) is optional and disabled by default.  When
+enabled, it opens a second, plain-HTTP Pingora listener on a separate port for
+load balancers (such as an AWS Network Load Balancer using a health-check port
+override) and container orchestrators that cannot present DenBrowser attestation
+tokens or mTLS client certificates:
+
+```toml
+[health]
+enabled = true
+listen  = "0.0.0.0:8082"
+path    = "/healthz"
+```
+
+- `enabled` — master switch (default `false`).  Omitting `[health]` opens no
+  extra port.
+- `listen` — `IP:port` bind address, required when enabled.  Startup aborts if
+  the port is `0` or if the address overlaps `[proxy].listen`.
+- `path` — origin-form path that answers `200 OK` (`ok\n`), default `"/healthz"`.
+  Accepts `GET` and `HEAD` (on `SIGTERM`, Pingora stops accepting new
+  connections on both listeners immediately, while already-accepted in-flight
+  probes receive `503 Service Unavailable`), returns `404` on any other path,
+  `405` (`Allow: GET, HEAD`) on any other method, and closes clean TCP
+  connect/close probes quietly.
+
+Because this service is separate from `DenBrowserProxy`, probes produce **no
+audit records and no `INFO`/`WARN`/`ERROR` log lines**, do not consume
+`[rate_limiting]` budgets, and keep working when `[mtls]` is enabled on
+`[proxy].listen`.  The check is intentionally shallow — it verifies the proxy
+process and Pingora event loop are serving without probing `[proxy].upstream`.
+Restrict `[health].listen` at the network layer (for example, VPC/NLB security
+groups only, with no external load-balancer listener forwarding to it).
 
 **Attestation key** (`[attestation]`) is also required — it names
 this proxy's EC P-256 attestation private key, the private half of the public key

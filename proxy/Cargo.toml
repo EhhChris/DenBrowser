@@ -41,9 +41,12 @@ sha2    = "0.10"
 # `openssl-src` in Cargo.lock and rebuilding, never via the image's packages.
 openssl = "0.10"
 
-# `tokio::net::lookup_host` for the machine-identity forward-DNS check.  Already
-# present transitively (pingora's runtime); named here only to reach `net`.
-tokio   = { version = "1", features = ["net"] }
+# `tokio::net::lookup_host` for the machine-identity forward-DNS check, plus
+# `sync` and `time` for the health endpoint's concurrency cap and overall
+# connection timeout.  Already present transitively (pingora's runtime); named
+# here explicitly so those modules stay enabled regardless of pingora's feature
+# set.
+tokio   = { version = "1", features = ["net", "sync", "time"] }
 
 base64     = "0.22"
 bytes      = "1"

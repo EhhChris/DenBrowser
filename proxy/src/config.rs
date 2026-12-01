@@ -18,6 +18,9 @@ pub struct Config {
     pub proxy: ProxyConfig,
 
     #[serde(default)]
+    pub health: HealthConfig,
+
+    #[serde(default)]
     pub attestation: AttestationConfig,
 
     #[serde(default)]
@@ -107,6 +110,44 @@ impl ProxyConfig {
             );
         }
         Ok(())
+    }
+}
+
+/// `[health]` — optional dedicated plain-HTTP health-check listener on a
+/// separate port.
+///
+/// Load balancers (such as an AWS Network Load Balancer using a health-check
+/// port override) and container orchestrators send frequent probes that cannot
+/// present DenBrowser attestation tokens or mTLS client certificates.  Serving
+/// them on a separate Pingora service keeps the main TLS listener strict and
+/// prevents probe spam in the audit and system logs.
+///
+/// Disabled by default: existing configs without `[health]` open no extra port.
+/// Uses container-level `#[serde(default)]` (like [`LoggingConfig`]) so serde
+/// and [`Default`] share one source of truth for the non-empty default `path`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct HealthConfig {
+    /// Master on/off switch for the dedicated health-check listener.
+    pub enabled: bool,
+
+    /// Address and port (`IP:port`, e.g. `"0.0.0.0:8082"`) for the plain-HTTP
+    /// health listener.  Required when `enabled = true`, and must not overlap
+    /// `[proxy].listen`.
+    pub listen: String,
+
+    /// HTTP path that answers `200 OK` (default `"/healthz"`).  Requests to any
+    /// other path return `404 Not Found`.
+    pub path: String,
+}
+
+impl Default for HealthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: String::new(),
+            path: "/healthz".to_owned(),
+        }
     }
 }
 
@@ -850,6 +891,10 @@ mod tests {
         assert_eq!(operational.logging.rotation, "daily");
         assert_eq!(operational.logging.max_files, 14);
         assert!(operational.logging.stderr);
+        assert!(!operational.health.enabled);
+        assert!(!example.health.enabled);
+        assert_eq!(operational.health.path, "/healthz");
+        assert_eq!(example.health.path, "/healthz");
     }
 
     #[test]
@@ -1121,6 +1166,8 @@ mod tests {
             "WS" => Ok("ws-*.corp.example.com".to_owned()),
             "APP" => Ok("example.com".to_owned()),
             "HEALTH" => Ok("health-checker".to_owned()),
+            "HEALTH_LISTEN" => Ok("0.0.0.0:8082".to_owned()),
+            "HEALTH_PATH" => Ok("/readyz".to_owned()),
             "LEVEL" => Ok("warn".to_owned()),
             _ => Err(std::env::VarError::NotPresent),
         };
@@ -1132,6 +1179,11 @@ mod tests {
             tls_cert = "${CERTS}/proxy.crt"
             tls_key = "${CERTS}/proxy.key"
             tls_key_passphrase = "${PASS}"
+
+            [health]
+            enabled = true
+            listen = "${HEALTH_LISTEN}"
+            path = "${HEALTH_PATH}"
 
             [attestation]
             private_key = "${CERTS}/attest.pem"
@@ -1164,6 +1216,9 @@ mod tests {
         assert_eq!(c.proxy.tls_cert, "/run/secrets/proxy.crt");
         assert_eq!(c.proxy.tls_key, "/run/secrets/proxy.key");
         assert_eq!(c.proxy.tls_key_passphrase.expose(), "correct horse");
+        assert!(c.health.enabled);
+        assert_eq!(c.health.listen, "0.0.0.0:8082");
+        assert_eq!(c.health.path, "/readyz");
         assert_eq!(c.attestation.private_key, "/run/secrets/attest.pem");
         assert_eq!(c.mtls.client_ca, "/run/secrets/user-ca.pem");
         assert_eq!(c.proxy_bypass.allowed_subjects, ["health-checker"]);
@@ -1336,6 +1391,62 @@ mod tests {
             [logging]
             dir = "/var/log/denbrowser"
             path = "/var/log/denbrowser/proxy.log"
+        "#;
+        assert!(toml::from_str::<Config>(toml).is_err());
+    }
+
+    #[test]
+    fn health_defaults_off_with_healthz_path() {
+        let c = Config::default();
+        assert!(!c.health.enabled);
+        assert!(c.health.listen.is_empty());
+        assert_eq!(c.health.path, "/healthz");
+    }
+
+    #[test]
+    fn health_serde_defaults_match_the_default_impl() {
+        let parsed: Config = toml::from_str("[health]\n").unwrap();
+        let default = HealthConfig::default();
+        assert_eq!(parsed.health.enabled, default.enabled);
+        assert_eq!(parsed.health.listen, default.listen);
+        assert_eq!(parsed.health.path, default.path);
+    }
+
+    #[test]
+    fn parses_health_config_and_keeps_default_path() {
+        let c: Config = toml::from_str(
+            r#"
+            [health]
+            enabled = true
+            listen = "0.0.0.0:8082"
+        "#,
+        )
+        .unwrap();
+        assert!(c.health.enabled);
+        assert_eq!(c.health.listen, "0.0.0.0:8082");
+        assert_eq!(c.health.path, "/healthz");
+
+        let custom: Config = toml::from_str(
+            r#"
+            [health]
+            enabled = true
+            listen = "127.0.0.1:9000"
+            path = "/ready"
+        "#,
+        )
+        .unwrap();
+        assert!(custom.health.enabled);
+        assert_eq!(custom.health.listen, "127.0.0.1:9000");
+        assert_eq!(custom.health.path, "/ready");
+    }
+
+    #[test]
+    fn health_unknown_key_is_rejected() {
+        let toml = r#"
+            [health]
+            enabled = true
+            listen = "0.0.0.0:8082"
+            port = 8082
         "#;
         assert!(toml::from_str::<Config>(toml).is_err());
     }

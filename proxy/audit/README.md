@@ -45,6 +45,10 @@ leave no trace. That line carries the raw request, attestation token and
 machine certificate included, so keep `pingora_proxy` at `info` or above in
 production.
 
+Probes to the optional dedicated health-check listener (`[health]`) run on a
+separate Pingora service rather than `DenBrowserProxy`, so they produce no
+audit records and no `INFO`/`WARN`/`ERROR` system lines.
+
 ## Audit record fields
 
 Every audit record has every field below. A value that doesn't apply is `null`;

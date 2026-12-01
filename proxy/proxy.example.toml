@@ -82,6 +82,41 @@ tls_key = "../build/proxy-tls.key"
 
 # ---------------------------------------------------------------------------
 
+[health]
+# OPTIONAL. Dedicated plain-HTTP health-check listener on a separate port.
+#
+# Load balancers (such as an AWS Network Load Balancer using a health-check
+# port override) and container orchestrators probe frequently and cannot send
+# DenBrowser attestation tokens or mTLS client certificates. Running those
+# probes against a dedicated Pingora service keeps [proxy].listen strict (no
+# unauthenticated paths, no mTLS/TLS handshake errors) and emits zero audit
+# or INFO log lines per probe.
+#
+# Shallow by design: GET or HEAD to `path` returns 200 OK while the proxy is
+# serving (on SIGTERM, Pingora stops accepting new connections on both
+# listeners immediately, while any already-accepted in-flight probe receives
+# 503 Service Unavailable); any other path returns 404, any other method
+# returns 405, and clean TCP connect/close probes close silently. Does not
+# contact `[proxy].upstream`.
+#
+# NETWORK ISOLATION: do not expose this port externally. In AWS, point the NLB
+# Target Group's Health Check Port override at this port, do not create an NLB
+# listener for it, and restrict inbound access in the proxy's Security Group to
+# VPC/NLB subnets only.
+#
+# Disabled by default: existing configs without [health] open no extra port.
+enabled = false
+
+# Address and port (`IP:port`) for the plain-HTTP health listener. Required
+# when enabled = true, and must not overlap [proxy].listen.
+listen = "0.0.0.0:8082"
+
+# Origin-form path that answers 200 OK (default "/healthz"). Must start with
+# "/", contain visible ASCII only, and carry no query string or fragment.
+path = "/healthz"
+
+# ---------------------------------------------------------------------------
+
 [attestation]
 # REQUIRED.  Path to this proxy's EC P-256 attestation private key (SEC1 PEM) —
 # the private half of the public key baked into the browser build for this

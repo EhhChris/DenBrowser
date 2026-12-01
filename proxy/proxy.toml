@@ -11,6 +11,16 @@ tls_key = "../build/proxy-tls.key"
 
 # ---------------------------------------------------------------------------
 
+[health]
+# Optional dedicated plain-HTTP health-check listener on a separate port for
+# load-balancer probes (e.g. AWS NLB health-check port override). Emits no
+# audit or INFO log lines per probe; restrict access at the network layer.
+enabled = false
+listen = "0.0.0.0:8082"
+path = "/healthz"
+
+# ---------------------------------------------------------------------------
+
 [attestation]
 # REQUIRED.  This proxy's EC P-256 attestation private key (SEC1 PEM) — the
 # private half of the public key baked into the browser build for this proxy.
