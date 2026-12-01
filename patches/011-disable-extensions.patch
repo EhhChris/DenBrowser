@@ -40,10 +40,10 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 
 diff --git a/toolkit/mozapps/extensions/internal/XPIInstall.sys.mjs b/toolkit/mozapps/extensions/internal/XPIInstall.sys.mjs
-index d05c9c803c12..80e83bbdd241 100644
+index 2099c2d484c7..00fdd4f2656e 100644
 --- a/toolkit/mozapps/extensions/internal/XPIInstall.sys.mjs
 +++ b/toolkit/mozapps/extensions/internal/XPIInstall.sys.mjs
-@@ -1395,6 +1395,8 @@ class AddonInstall {
+@@ -1403,6 +1403,8 @@ class AddonInstall {
     * @throws if installation cannot proceed from the current state
     */
    install() {

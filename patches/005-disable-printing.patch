@@ -376,10 +376,10 @@ index a5f443bc61c2..58942c385019 100644
    nsCOMPtr<nsIPrintSettingsService> printSettingsService =
        do_GetService("@mozilla.org/gfx/printsettings-service;1");
 diff --git a/gfx/thebes/moz.build b/gfx/thebes/moz.build
-index 6919fcff1cd3..d757eedd4cc0 100644
+index a9f68b056300..c30885648b19 100644
 --- a/gfx/thebes/moz.build
 +++ b/gfx/thebes/moz.build
-@@ -85,16 +85,12 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
+@@ -86,16 +86,12 @@ if CONFIG["MOZ_WIDGET_TOOLKIT"] == "android":
          "gfxFT2FontBase.h",
          "gfxFT2Fonts.h",
      ]
@@ -396,7 +396,7 @@ index 6919fcff1cd3..d757eedd4cc0 100644
      ]
      UNIFIED_SOURCES += [
          "AndroidSystemFontIterator.cpp",
-@@ -115,27 +111,16 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):
+@@ -116,27 +112,16 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] in ("cocoa", "uikit"):
          "gfxQuartzNativeDrawing.cpp",
          "gfxQuartzSurface.cpp",
      ]
@@ -424,7 +424,7 @@ index 6919fcff1cd3..d757eedd4cc0 100644
      ]
  
      if CONFIG["MOZ_X11"]:
-@@ -158,10 +143,6 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+@@ -159,10 +144,6 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
          "gfxWindowsPlatform.h",
          "gfxWindowsSurface.h",
      ]
@@ -435,7 +435,7 @@ index 6919fcff1cd3..d757eedd4cc0 100644
      SOURCES += [
          "DisplayConfigWindows.cpp",
          "gfxDWriteCommon.cpp",
-@@ -169,13 +150,23 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
+@@ -170,13 +151,23 @@ elif CONFIG["MOZ_WIDGET_TOOLKIT"] == "windows":
          "gfxWindowsNativeDrawing.cpp",
          "gfxWindowsPlatform.cpp",
          "gfxWindowsSurface.cpp",
@@ -947,7 +947,7 @@ index 6bb563066fea..71a5fe6d04f8 100644
  #include "nsToolkitCompsCID.h"
  
  #include "mozilla/widget/ScreenManager.h"
-@@ -78,10 +80,12 @@
+@@ -78,10 +80,12 @@ MAKE_GENERIC_CTOR(nsTransferable, nsITransferable)
  MAKE_GENERIC_CTOR(nsHTMLFormatConverter, nsIFormatConverter)
  MAKE_GENERIC_CTOR(nsClipboardHelper, nsIClipboardHelper)
  MAKE_GENERIC_CTOR(nsDragService, nsIDragService)

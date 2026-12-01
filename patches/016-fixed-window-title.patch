@@ -85,7 +85,7 @@ diff --git a/widget/cocoa/nsCocoaWindow.mm b/widget/cocoa/nsCocoaWindow.mm
 index 55c5ebc0b0d2..f078978e6a6e 100644
 --- a/widget/cocoa/nsCocoaWindow.mm
 +++ b/widget/cocoa/nsCocoaWindow.mm
-@@ -6991,10 +6991,11 @@ static bool AlwaysUsesNativeFullScreen() {
+@@ -6991,10 +6991,11 @@ nsresult nsCocoaWindow::SetTitle(const nsAString& aTitle) {
      return NS_OK;
    }
  
