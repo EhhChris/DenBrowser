@@ -62,12 +62,16 @@ upstream = "localhost:8443"
 # a warning at every start. Default: false (the hostname is checked).
 # upstream_skip_hostname_verification = true
 
-# OPTIONAL. Present tls_cert and tls_key (below) to the upstream as this
-# proxy's TLS client certificate. Needed when the upstream requires a client
-# certificate at the handshake (Apache `SSLVerifyClient require`, nginx
-# `ssl_verify_client on`). Without it such an upstream refuses the connection:
-# the browser gets a 502, and this proxy logs a TLS alert from the upstream
-# ("certificate required", alert 116, or "handshake failure").
+# OPTIONAL. Present tls_cert (below) to the upstream as this proxy's TLS client
+# certificate. Only the certificate is sent. tls_key never leaves the proxy: it
+# signs the handshake to prove the proxy holds the certificate's key, as it
+# already does for the browser-facing listener.
+#
+# Needed when the upstream requires a client certificate at the handshake
+# (Apache `SSLVerifyClient require`, nginx `ssl_verify_client on`). Without it
+# such an upstream refuses the connection: the browser gets a 502, and this
+# proxy logs a TLS alert from the upstream ("certificate required", alert 116,
+# or "handshake failure").
 #
 # The whole chain in tls_cert is sent, leaf first. The upstream must trust the
 # issuing CA for client certificates, and the certificate must allow that use:

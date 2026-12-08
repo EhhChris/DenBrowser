@@ -8,8 +8,9 @@ upstream = "localhost:8443"
 # upstream_ca = "/run/secrets/upstream_ca.pem"
 # Optional: skip only the upstream hostname check; the CA is still verified.
 # upstream_skip_hostname_verification = true
-# Optional: present tls_cert/tls_key to the upstream as a TLS client
-# certificate, for an upstream that requires one. See proxy.example.toml.
+# Optional: present tls_cert to the upstream as a TLS client certificate, for
+# an upstream that requires one. tls_key signs the handshake and is never
+# sent. See proxy.example.toml.
 # upstream_present_tls_cert = true
 tls_cert = "../build/proxy-tls.crt"
 tls_key = "../build/proxy-tls.key"

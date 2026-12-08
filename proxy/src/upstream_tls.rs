@@ -11,11 +11,13 @@
 //!
 //! By default the proxy offers the upstream no client certificate, and an
 //! upstream that requires one refuses the connection.  With
-//! `[proxy].upstream_present_tls_cert` it presents its listener identity
-//! (`tls_cert`, `tls_key`).  The user's certificate is never a candidate: it
-//! ends at the listener, and presenting it again would take the user's private
-//! key.  So the upstream authenticates *this proxy* on every request, and
-//! learns nothing from the handshake about which user is behind it.
+//! `[proxy].upstream_present_tls_cert` it presents its listener certificate
+//! (`tls_cert`), signing the handshake with `tls_key` to prove it holds that
+//! certificate's key; the key itself is never sent.  The user's certificate is
+//! never a candidate: it ends at the listener, and presenting it again would
+//! take the user's private key.  So the upstream authenticates *this proxy* on
+//! every request, and learns nothing from the handshake about which user is
+//! behind it.
 
 use std::sync::Arc;
 

@@ -389,7 +389,9 @@ requires one at the handshake (Apache `SSLVerifyClient require`, nginx
 `ssl_verify_client on`) then refuses every connection: the browser gets a `502`
 and the proxy logs a TLS alert from the upstream, `certificate required`
 (alert 116) under TLS 1.3. Set `upstream_present_tls_cert` to have the proxy
-present its own listener identity, `tls_cert` and `tls_key`:
+present its own listener certificate, `tls_cert`. Only the certificate is sent;
+`tls_key` never leaves the proxy and is used to sign the handshake, proving the
+proxy holds the certificate's key, as it does for the listener:
 
 ```toml
 [proxy]

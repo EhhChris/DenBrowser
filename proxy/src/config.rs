@@ -71,11 +71,13 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub upstream_skip_hostname_verification: bool,
 
-    /// Present `tls_cert` and `tls_key` to the upstream as this proxy's TLS
-    /// client certificate, for an upstream that requires one at the handshake
-    /// (Apache's `SSLVerifyClient require`).  Off by default: no client
-    /// certificate is offered.  The upstream sees the proxy's certificate on
-    /// every request, never the user's — see `upstream_tls`.
+    /// Present `tls_cert` to the upstream as this proxy's TLS client
+    /// certificate, for an upstream that requires one at the handshake
+    /// (Apache's `SSLVerifyClient require`).  Only the certificate is sent:
+    /// `tls_key` signs the handshake and never leaves the proxy.  Off by
+    /// default: no client certificate is offered.  The upstream sees the
+    /// proxy's certificate on every request, never the user's — see
+    /// `upstream_tls`.
     #[serde(default)]
     pub upstream_present_tls_cert: bool,
 
