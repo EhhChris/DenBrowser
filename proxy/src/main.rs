@@ -136,10 +136,10 @@ impl ProxyHttp for DenBrowserProxy {
 
     /// The single upstream, over TLS with HTTP/2 preferred.
     ///
-    /// Beyond the protocol preference and the upstream trust settings that
-    /// `UpstreamTls::apply` installs, `PeerOptions` are left at pingora's
-    /// defaults.  Two of those defaults changed in pingora 0.9.0 and were
-    /// accepted deliberately:
+    /// Beyond the protocol preference and what `UpstreamTls::apply` installs
+    /// (the upstream trust settings and, when configured, this proxy's client
+    /// certificate), `PeerOptions` are left at pingora's defaults.  Two of those
+    /// defaults changed in pingora 0.9.0 and were accepted deliberately:
     ///
     /// * `http_upstream_request_policy` strips hop-by-hop headers (`Connection`,
     ///   `TE`, `Keep-Alive`, `Upgrade`, …) and any header the client nominated
@@ -585,13 +585,44 @@ fn main() {
         info!("health endpoint disabled");
     }
 
-    let upstream_tls = UpstreamTls::from_config(&config.proxy, args.insecure_upstream)
-        .unwrap_or_else(|e| fatal(e));
+    // The listener's private key, read and — when encrypted — decrypted once
+    // here (see `tls_key`).  It is loaded this early because it is also the key
+    // of the client certificate `upstream_present_tls_cert` presents upstream.
+    let listener_key = tls_key::load(&config.proxy).unwrap_or_else(|e| fatal(e));
+
+    let upstream_tls =
+        UpstreamTls::from_config(&config.proxy, &listener_key, args.insecure_upstream)
+            .unwrap_or_else(|e| fatal(e));
     if !config.proxy.upstream_ca.is_empty() {
         info!(
             "upstream CA bundle loaded from {}",
             config.proxy.upstream_ca
         );
+    }
+    if config.proxy.upstream_present_tls_cert {
+        info!(
+            "upstream client certificate enabled — presenting {} to the upstream",
+            config.proxy.tls_cert
+        );
+    }
+    // Said at every start, like --insecure-upstream below: the upstream is no
+    // longer told apart from another holder of a certificate from the same CA.
+    // Under --insecure-upstream that warning already covers this one.
+    if config.proxy.upstream_skip_hostname_verification && !args.insecure_upstream {
+        if config.proxy.upstream_ca.is_empty() {
+            warn!(
+                "upstream hostname verification disabled \
+                 ([proxy].upstream_skip_hostname_verification) with the system trust store — \
+                 a certificate from any public CA is accepted as the upstream; set \
+                 [proxy].upstream_ca to the upstream's private CA"
+            );
+        } else {
+            warn!(
+                "upstream hostname verification disabled \
+                 ([proxy].upstream_skip_hostname_verification) — any server certificate \
+                 issued under [proxy].upstream_ca is accepted as the upstream"
+            );
+        }
     }
 
     // Attestation key: required, and validated here so a proxy that could
@@ -712,10 +743,9 @@ fn main() {
     // HTTP/2 resets only that stream, where over HTTP/1.1 it closes the
     // connection.
     //
-    // The key is read and, when encrypted, decrypted here (see `tls_key`), then
-    // installed as a key rather than a path: OpenSSL's path-based loader has no
-    // way to be given a passphrase.
-    let listener_key = tls_key::load(&config.proxy).unwrap_or_else(|e| fatal(e));
+    // The key was read and, when encrypted, decrypted above (see `tls_key`); it
+    // is installed as a key rather than a path because OpenSSL's path-based
+    // loader has no way to be given a passphrase.
     // Both arms start from the Mozilla-intermediate acceptor that
     // `TlsSettings::intermediate` builds, without its path-based key loading;
     // mTLS adds the callback that records the verified client identity.
@@ -939,6 +969,16 @@ mod tests {
         (session, written)
     }
 
+    /// Default upstream TLS: system CA store, verification on, no client
+    /// certificate — so the key it is handed goes unused.
+    fn default_upstream_tls() -> UpstreamTls {
+        let group =
+            openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
+        let key = openssl::pkey::PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap())
+            .unwrap();
+        UpstreamTls::from_config(&config::ProxyConfig::default(), &key, false).unwrap()
+    }
+
     /// A proxy with attestation only: no rate limit, bypass or machine layer.
     /// The key is a throwaway — none of these tests presents a token.
     fn test_proxy() -> DenBrowserProxy {
@@ -949,8 +989,7 @@ mod tests {
             .private_key_to_pem()
             .unwrap();
         let verifier = Verifier::from_pem(std::str::from_utf8(&pem).unwrap()).unwrap();
-        // Default upstream trust: system CA store, verification on.
-        let upstream_tls = UpstreamTls::from_config(&config::ProxyConfig::default(), false).unwrap();
+        let upstream_tls = default_upstream_tls();
         DenBrowserProxy::new(verifier, "upstream.internal:443", upstream_tls, None, None, None)
             .unwrap()
     }
@@ -1067,7 +1106,7 @@ mod tests {
         let (current_pem, current) = attest_key();
         let (previous_pem, previous) = attest_key();
         let verifier = Verifier::from_pems(&current_pem, Some(&previous_pem)).unwrap();
-        let upstream_tls = UpstreamTls::from_config(&config::ProxyConfig::default(), false).unwrap();
+        let upstream_tls = default_upstream_tls();
         let proxy =
             DenBrowserProxy::new(verifier, "upstream.internal:443", upstream_tls, None, None, None)
                 .unwrap();

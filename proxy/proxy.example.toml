@@ -49,6 +49,50 @@ upstream = "localhost:8443"
 # verification, even when this bundle is configured.
 # upstream_ca = "/run/secrets/upstream_ca.pem"
 
+# OPTIONAL. Skip ONLY the hostname check on the upstream's certificate. The
+# certificate must still chain to upstream_ca (or the system trust store).
+# For an upstream reached by an address its certificate does not name, such as
+# an IP address or a load balancer's DNS name. An IP address in `upstream` fails
+# the hostname check even when the certificate lists that address, because the
+# check compares DNS names only.
+#
+# With this set, ANY server certificate issued by a trusted CA is accepted as
+# the upstream, so set upstream_ca to the upstream's private CA: with the system
+# trust store, a certificate from any public CA would do. The proxy says so in
+# a warning at every start. Default: false (the hostname is checked).
+# upstream_skip_hostname_verification = true
+
+# OPTIONAL. Present tls_cert (below) to the upstream as this proxy's TLS client
+# certificate. Only the certificate is sent. tls_key never leaves the proxy: it
+# signs the handshake to prove the proxy holds the certificate's key, as it
+# already does for the browser-facing listener.
+#
+# Needed when the upstream requires a client certificate at the handshake
+# (Apache `SSLVerifyClient require`, nginx `ssl_verify_client on`). Without it
+# such an upstream refuses the connection: the browser gets a 502, and this
+# proxy logs a TLS alert from the upstream ("certificate required", alert 116,
+# or "handshake failure").
+#
+# The whole chain in tls_cert is sent, leaf first. The upstream must trust the
+# issuing CA for client certificates, and the certificate must allow that use:
+# one whose extendedKeyUsage lists only serverAuth is refused by an
+# OpenSSL-based upstream (it logs "unsuitable certificate purpose"; this proxy
+# logs TLS alert 43, "unsupported certificate"). The proxy warns at startup
+# when tls_cert does not allow it.
+#
+# The upstream then sees THIS PROXY's certificate on every request, never the
+# user's. A user's certificate ends at this proxy ([mtls] below) and cannot be
+# presented again, which would take the user's private key. An upstream that
+# reads the user's identity from the client certificate will therefore see the
+# proxy instead; one that only requires a certificate, and identifies the user
+# some other way (a session, OIDC), needs nothing more.
+#
+# If the same CA also issues user certificates, the upstream cannot tell this
+# proxy from a user by CA alone: restrict who can reach the upstream, or have
+# it require this certificate's subject, or users can go around the proxy.
+# Default: false (no client certificate is offered).
+# upstream_present_tls_cert = true
+
 # REQUIRED. TLS identity presented to the browser. The browser pins the
 # certificate's SPKI, so rotating it requires rebuilding DenBrowser with the
 # new certificate or pin in config/site-config.json.

@@ -62,6 +62,25 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub upstream_ca: String,
 
+    /// Skip the hostname check on the upstream's certificate, while still
+    /// requiring it to chain to `upstream_ca` (or the default trust store).
+    /// For an upstream reached by an address its certificate does not name,
+    /// such as an IP address or a load balancer's DNS name.  Off by default.
+    /// With it on, any server certificate the trusted CA(s) issued is accepted
+    /// as the upstream, so it belongs with a private `upstream_ca`.
+    #[serde(default)]
+    pub upstream_skip_hostname_verification: bool,
+
+    /// Present `tls_cert` to the upstream as this proxy's TLS client
+    /// certificate, for an upstream that requires one at the handshake
+    /// (Apache's `SSLVerifyClient require`).  Only the certificate is sent:
+    /// `tls_key` signs the handshake and never leaves the proxy.  Off by
+    /// default: no client certificate is offered.  The upstream sees the
+    /// proxy's certificate on every request, never the user's — see
+    /// `upstream_tls`.
+    #[serde(default)]
+    pub upstream_present_tls_cert: bool,
+
     /// Path to the TLS server certificate chain in PEM format.
     #[serde(default)]
     pub tls_cert: String,
@@ -587,6 +606,10 @@ mod tests {
         assert!(c.proxy.listen.is_empty());
         assert!(c.proxy.upstream.is_empty());
         assert!(c.proxy.upstream_ca.is_empty());
+        // Both upstream TLS switches are opt-in: the hostname is checked and no
+        // client certificate is offered unless the operator says otherwise.
+        assert!(!c.proxy.upstream_skip_hostname_verification);
+        assert!(!c.proxy.upstream_present_tls_cert);
         assert!(c.proxy.tls_cert.is_empty());
         assert!(c.proxy.tls_key.is_empty());
         // Optional: a plaintext key needs no passphrase.
@@ -629,6 +652,30 @@ mod tests {
 
         let c: Config = toml::from_str("[proxy]\nupstream_ca = \"\"\n").unwrap();
         assert!(c.proxy.upstream_ca.is_empty());
+    }
+
+    #[test]
+    fn parses_optional_upstream_tls_switches() {
+        let c: Config = toml::from_str(
+            r#"
+            [proxy]
+            upstream_skip_hostname_verification = true
+            upstream_present_tls_cert = true
+        "#,
+        )
+        .unwrap();
+        assert!(c.proxy.upstream_skip_hostname_verification);
+        assert!(c.proxy.upstream_present_tls_cert);
+
+        // Each is independent of the other, and omitting one leaves it off.
+        let c: Config = toml::from_str("[proxy]\nupstream_present_tls_cert = true\n").unwrap();
+        assert!(c.proxy.upstream_present_tls_cert);
+        assert!(!c.proxy.upstream_skip_hostname_verification);
+
+        // Booleans, not paths: a string is a type error rather than "truthy".
+        assert!(
+            toml::from_str::<Config>("[proxy]\nupstream_present_tls_cert = \"yes\"\n").is_err()
+        );
     }
 
     #[test]

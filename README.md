@@ -364,6 +364,63 @@ the proxy container and use its container path. The development-only
 `--insecure-upstream` / `DENBROWSER_INSECURE_UPSTREAM` switch still disables both
 upstream certificate and hostname verification, even with a CA bundle configured.
 
+To keep certificate verification but drop only the hostname check, set
+`upstream_skip_hostname_verification`:
+
+```toml
+[proxy]
+upstream = "10.0.4.17:443"
+upstream_ca = "/run/secrets/partner-a-upstream-ca.pem"
+upstream_skip_hostname_verification = true
+```
+
+This is for an upstream reached by an address its certificate does not name: a
+load balancer's DNS name, or an IP address. An IP address in `upstream` fails
+the hostname check even when the certificate lists that address, because the
+check compares DNS names only; no SNI is sent for one either, so the upstream
+selects its default TLS virtual host. With the check off, **any** server
+certificate issued by a trusted CA is accepted as the upstream, so pair it with
+a private `upstream_ca`: under the system trust store a certificate from any
+public CA would be accepted. The proxy logs a warning saying which at every
+start.
+
+By default the proxy offers the upstream no client certificate. An upstream that
+requires one at the handshake (Apache `SSLVerifyClient require`, nginx
+`ssl_verify_client on`) then refuses every connection: the browser gets a `502`
+and the proxy logs a TLS alert from the upstream, `certificate required`
+(alert 116) under TLS 1.3. Set `upstream_present_tls_cert` to have the proxy
+present its own listener certificate, `tls_cert`. Only the certificate is sent;
+`tls_key` never leaves the proxy and is used to sign the handshake, proving the
+proxy holds the certificate's key, as it does for the listener:
+
+```toml
+[proxy]
+upstream = "app-backend.partner-a.internal:443"
+upstream_ca = "/run/secrets/partner-a-upstream-ca.pem"
+tls_cert = "/etc/denbrowser/partner-a-tls.crt"
+tls_key = "/etc/denbrowser/partner-a-tls.key"
+upstream_present_tls_cert = true
+```
+
+- The whole chain in `tls_cert` is sent, leaf first, with the key loaded once at
+  startup (passphrase included); restart the proxy after replacing either file.
+- The upstream must trust the issuing CA for client certificates, and the
+  certificate must allow that use. One whose `extendedKeyUsage` lists only
+  `serverAuth`, as web-server certificates often do, is refused by an
+  OpenSSL-based upstream: it logs `unsuitable certificate purpose` and the proxy
+  logs TLS alert 43, `unsupported certificate`. The proxy warns at startup when
+  `tls_cert` does not allow client authentication.
+- The upstream sees **the proxy's** certificate on every request, never the
+  user's. The user's certificate ends at the proxy's listener (`[mtls]`), and
+  presenting it again would take the user's private key. An upstream that only
+  requires a certificate and identifies the user another way (a session cookie,
+  OIDC) needs nothing more; one that reads the user's identity from the client
+  certificate will see the proxy instead.
+- If the same CA also issues user certificates, the upstream cannot tell the
+  proxy from a user by CA alone. Restrict network access to the upstream, or
+  have it require this certificate's subject, so that users cannot connect to
+  it directly and skip attestation.
+
 The key may be passphrase-protected, in either PEM form OpenSSL writes (PKCS#8
 `ENCRYPTED PRIVATE KEY` or the legacy `Proc-Type: 4,ENCRYPTED`). Supply the
 passphrase with **one** of two optional settings: `tls_key_passphrase_file`, a
