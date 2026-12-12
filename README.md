@@ -48,7 +48,7 @@ cd ../..
 
 On Windows x64, use `./build.sh --msi` to also produce a per-machine installer
 for `C:\Program Files\DenBrowser`. See [Building the Windows MSI](docs/windows-msi.md)
-for the WiX prerequisite, packaging an existing build, and release checks.
+for .NET and WiX 7 setup, packaging an existing build, and release checks.
 
 ---
 

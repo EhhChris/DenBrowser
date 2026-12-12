@@ -6,30 +6,31 @@ The MSI is optional. Without `--msi`, the usual build needs no installer tools.
 
 ## One-time setup
 
-Install [WiX Toolset 3.14.1](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm)
-on the build machine and reopen MozillaBuild. The script looks for
-`bin/heat.exe`, `bin/candle.exe` and `bin/light.exe` under `WIX`, falling back to
-`C:\Program Files (x86)\WiX Toolset v3.14`. For a portable install, extract
-`wix314-binaries.zip` into a `bin` directory and set its parent as the WiX root.
+Use the [Windows x64 .NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
+and a build host with the Windows Installer service available for validation.
+The repository pins [WiX 7.0.1](https://www.nuget.org/packages/wix/7.0.1) as a
+local .NET tool in `.config/dotnet-tools.json`. The manifest allows it to run
+on the newer .NET runtime included with that SDK. Neither dependency is
+needed on the client. A global WiX installation can remain in place.
+
+Before using the official binaries, review the [WiX 7 agreement](https://github.com/wixtoolset/wix/blob/v7.0.1/src/setup/OSMFEULA.rtf).
+Its maintenance fee applies to revenue-generating use by users with at least
+US$10,000 in annual gross revenue, subject to the exemptions in the agreement.
+The license of the software being packaged does not decide this.
+
+If you agree, run these commands once per build account on each machine.
+The initial restore requires access to NuGet or a configured package mirror.
 
 ```bash
-# Only for a portable install with tools in C:\tools\wix3141\bin
-export WIX='C:\tools\wix3141'
-```
-
-```bash
+dotnet tool restore
+dotnet tool run wix -- eula accept wix7
 python3 scripts/package_msi.py --check
 ```
 
-WiX is the only extra toolchain. Packaging uses the Firefox build's configured
-`mozmake` and Python's standard library. WiX requires the Windows Installer
-service for its database validation checks. Use a Windows build host with
-that service available. No WiX installation is needed on client machines.
-
-The pinned version matches the existing Windows build environment.
-[WiX v3 is out of community support](https://www.firegiant.com/wixtoolset/).
-Use trusted build inputs. The MSI uses standard Windows Installer actions
-and contains no WiX bootstrapper or custom action.
+Run `dotnet tool restore` again if the manifest changes. The build never
+accepts the agreement on your behalf. The preflight prints the local tool
+version. WiX checks [EULA acceptance](https://docs.firegiant.com/wix/osmf/)
+when building the MSI.
 
 ## Build or repackage
 
@@ -60,6 +61,10 @@ manifest and builds both `omni.ja` archives in a fresh staging directory.
 The MSI omits the NSIS uninstall helper. Windows Installer manages removal.
 The packager copies the effective files from `src/denbrowser-obj/dist/bin`
 after Step 6 of `build.sh`.
+
+WiX collects files only from that staging directory. The packager runs
+`wix build` followed by `wix msi validate` and replaces the output MSI only
+when both succeed. If validation fails, any previous MSI stays in place.
 
 | Installed under the application directory | Production | Development |
 | --- | --- | --- |

@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -22,6 +23,55 @@ class ProductVersionTests(unittest.TestCase):
         ]:
             with self.subTest(version=version, revision=revision), self.assertRaises(ValueError):
                 msi.product_version(version, revision)
+
+
+class WixTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="DenBrowser test ")
+        self.addCleanup(temp.cleanup)
+        self.stage = Path(temp.name) / "staged browser"
+        self.stage.mkdir()
+        (self.stage / "application.ini").write_text("[App]\nVersion=153.9.0\n")
+        self.output = Path(temp.name) / "output"
+        self.output.mkdir()
+
+    def test_build_and_validate_with_local_tool(self):
+        def run(args, *, cwd, check):
+            self.assertEqual(cwd, msi.ROOT)
+            self.assertTrue(check)
+            self.assertEqual(args[:5], ["dotnet", "tool", "run", "wix", "--"])
+            self.assertNotIn("-acceptEula", args)
+            if args[5] == "build":
+                self.assertEqual(args[args.index("-arch") + 1], "x64")
+                self.assertIn(f"Payload={self.stage.resolve()}", args)
+                self.assertIn("Dev=1", args)
+                self.assertIn("Version=153.9.2", args)
+                self.assertIn(msi.WXS, args)
+                args[args.index("-o") + 1].write_bytes(b"candidate")
+            else:
+                self.assertEqual(args[5:7], ["msi", "validate"])
+                self.assertEqual(args[-1].read_bytes(), b"candidate")
+
+        with mock.patch.object(msi.subprocess, "run", side_effect=run) as cli:
+            result = msi.build_msi(self.stage, True, 2, self.output)
+        self.assertEqual(cli.call_count, 2)
+        self.assertEqual(result.name, "DenBrowser-Dev-153.9.2-x64.msi")
+        self.assertEqual(result.read_bytes(), b"candidate")
+
+    def test_failed_validation_preserves_previous_msi(self):
+        dest = self.output / "DenBrowser-153.9.0-x64.msi"
+        dest.write_bytes(b"previous")
+
+        def run(args, **kwargs):
+            if "validate" in args:
+                raise subprocess.CalledProcessError(1, args)
+            args[args.index("-o") + 1].write_bytes(b"unvalidated")
+
+        with mock.patch.object(msi.subprocess, "run", side_effect=run):
+            with self.assertRaises(subprocess.CalledProcessError):
+                msi.build_msi(self.stage, False, 0, self.output)
+        self.assertEqual(dest.read_bytes(), b"previous")
+        self.assertEqual(list(self.output.iterdir()), [dest])
 
 
 class PayloadTests(unittest.TestCase):

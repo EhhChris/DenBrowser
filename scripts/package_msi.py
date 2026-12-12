@@ -4,7 +4,6 @@
 import argparse
 import configparser
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -15,6 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 OBJDIR = ROOT / "src/denbrowser-obj"
 WXS = ROOT / "installer/windows/DenBrowser.wxs"
+WIX = ("dotnet", "tool", "run", "wix", "--")
 OUTPUT = ROOT / "build/msi"
 POLICY = "distribution/policies.json"
 AUTOCONFIG = ("mozilla.cfg", "defaults/pref/autoconfig.js")
@@ -32,17 +32,17 @@ def product_version(version, revision):
     return f"{major}.{minor}.{build}"
 
 
-def wix_bin():
+def check_wix():
     if sys.platform != "win32":
         raise ValueError("MSI packaging requires Windows and MozillaBuild")
-    wix = Path(os.environ.get("WIX", r"C:\Program Files (x86)\WiX Toolset v3.14")).resolve() / "bin"
-    for tool in ("heat.exe", "candle.exe", "light.exe"):
-        if not (wix / tool).is_file():
-            raise ValueError(f"Missing {wix / tool}. Install WiX 3.14.1 or set WIX to its root.")
-    banner = subprocess.check_output([wix / "candle.exe", "-?"])
-    if b"3.14.1." not in banner:
-        raise ValueError(f"Expected WiX 3.14.1 in {wix}")
-    return wix
+    # Always resolve the tool manifest in this checkout, even when build.sh
+    # runs from the Firefox source tree or uses a different object directory.
+    try:
+        subprocess.run([*WIX, "--version"], cwd=ROOT, check=True)
+    except FileNotFoundError as exc:
+        raise ValueError("Install the .NET SDK for Windows. See docs/windows-msi.md.") from exc
+    except subprocess.CalledProcessError as exc:
+        raise ValueError(f"WiX unavailable. Run 'dotnet tool restore' in {ROOT}.") from exc
 
 
 def check_build(objdir, dev):
@@ -92,7 +92,7 @@ def prepare_payload(dist_bin, payload, dev):
         shutil.copyfile(dist_bin / name, target)
 
 
-def build_msi(wix, payload, dev, revision, output):
+def build_msi(payload, dev, revision, output):
     ini = configparser.ConfigParser(interpolation=None)
     ini.read(payload / "application.ini", encoding="utf-8")
     version = product_version(ini["App"]["Version"], revision)
@@ -100,21 +100,15 @@ def build_msi(wix, payload, dev, revision, output):
     dest = output / f"{name}-{version}-x64.msi"
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as work:
-        # Never load DLLs or register COM servers when harvesting this tree.
+        candidate = Path(work).resolve() / dest.name
         subprocess.run([
-            wix / "heat.exe", "dir", payload, "-nologo", "-ag", "-scom", "-sreg",
-            "-srd", "-sfrag", "-cg", "BrowserFiles", "-dr", "InstallFolder",
-            "-var", "var.Payload", "-out", "Files.wxs",
-        ], cwd=work, check=True)
-        subprocess.run([
-            wix / "candle.exe", "-nologo", "-arch", "x64", f"-dPayload={payload}",
-            f"-dDev={int(dev)}", f"-dVersion={version}", WXS, "Files.wxs",
-        ], cwd=work, check=True)
-        subprocess.run([
-            wix / "light.exe", "-nologo", "-spdb", "-dcl:mszip",
-            "-out", dest.name, "DenBrowser.wixobj", "Files.wixobj",
-        ], cwd=work, check=True)
-        (Path(work) / dest.name).replace(dest)
+            *WIX, "build", "-arch", "x64", "-dcl", "mszip",
+            "-d", f"Payload={payload.resolve()}", "-d", f"Dev={int(dev)}",
+            "-d", f"Version={version}", WXS, "-o", candidate,
+        ], cwd=ROOT, check=True)
+        # The WiX CLI runs ICE validation separately from compilation.
+        subprocess.run([*WIX, "msi", "validate", candidate], cwd=ROOT, check=True)
+        candidate.replace(dest)
     return dest
 
 
@@ -128,9 +122,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.revision <= 99:
         parser.error("--revision must be between 0 and 99")
-    wix = wix_bin()
+    check_wix()
     if args.check:
-        print(f"[msi] Using {wix}")
         return
 
     objdir = args.objdir.resolve()
@@ -140,7 +133,7 @@ def main():
         payload = Path(tmp)
         stage_browser(objdir, payload)
         prepare_payload(dist / "bin", payload, args.dev)
-        dest = build_msi(wix, payload, args.dev, args.revision, OUTPUT)
+        dest = build_msi(payload, args.dev, args.revision, OUTPUT)
     print(f"[msi] Created {dest}")
 
 
