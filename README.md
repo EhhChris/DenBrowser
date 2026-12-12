@@ -46,6 +46,10 @@ cd ../..
 ./build.sh # Attempts the full build process on the last esr version pulled by fetch-esr.sh
 ```
 
+On Windows x64, use `./build.sh --msi` to also produce a per-machine installer
+for `C:\Program Files\DenBrowser`. See [Building the Windows MSI](docs/windows-msi.md)
+for the WiX prerequisite, packaging an existing build, and release checks.
+
 ---
 
 ## Project structure

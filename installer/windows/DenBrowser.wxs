@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <?define ProductionCode="D12C4BA8-DBB8-4A52-81F4-98B3386255C7" ?>
+  <?define DevelopmentCode="1F963657-0E05-4671-93CC-BC0C1F799F57" ?>
+  <?if $(var.Dev) = 1 ?>
+    <?define ProductName="DenBrowser Dev" ?>
+    <?define UpgradeCode="$(var.DevelopmentCode)" ?>
+    <?define OtherCode="$(var.ProductionCode)" ?>
+  <?else?>
+    <?define ProductName="DenBrowser" ?>
+    <?define UpgradeCode="$(var.ProductionCode)" ?>
+    <?define OtherCode="$(var.DevelopmentCode)" ?>
+  <?endif?>
+
+  <Product Id="*" Name="$(var.ProductName)" Manufacturer="DenBrowser" Language="1033"
+           Version="$(var.Version)" UpgradeCode="$(var.UpgradeCode)">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
+    <MediaTemplate EmbedCab="yes" />
+    <!-- A rebuild has a new ProductCode. Include equal versions in the
+         detection range so two MSIs cannot own the same installation. -->
+    <Upgrade Id="$(var.UpgradeCode)">
+      <UpgradeVersion Maximum="$(var.Version)" IncludeMaximum="no" Property="PREVIOUS_VERSION" />
+      <UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="yes" OnlyDetect="yes" Property="SAME_OR_NEWER" />
+    </Upgrade>
+    <Condition Message="An equal or newer version of [ProductName] is already installed.">
+      Installed OR NOT SAME_OR_NEWER
+    </Condition>
+    <InstallExecuteSequence>
+      <RemoveExistingProducts After="InstallInitialize" />
+    </InstallExecuteSequence>
+
+    <!-- Both variants own the same files. Never upgrade production to a dev build. -->
+    <Upgrade Id="$(var.OtherCode)">
+      <UpgradeVersion Minimum="0.0.0" IncludeMinimum="yes" OnlyDetect="yes" Property="OTHER_VARIANT" />
+    </Upgrade>
+    <Condition Message="Uninstall the other DenBrowser variant first.">
+      Installed OR NOT OTHER_VARIANT
+    </Condition>
+
+    <Icon Id="DenBrowser.exe" SourceFile="$(var.Payload)\denbrowser.exe" />
+    <Property Id="ARPPRODUCTICON" Value="DenBrowser.exe" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="InstallFolder" Name="DenBrowser">
+          <Component Id="StartMenu" Guid="*">
+            <Shortcut Id="BrowserShortcut" Directory="ProgramMenuFolder" Name="$(var.ProductName)"
+                      Target="[InstallFolder]denbrowser.exe" WorkingDirectory="InstallFolder"
+                      Icon="DenBrowser.exe" />
+            <RegistryValue Root="HKLM" Key="Software\DenBrowser\Installer" Name="InstallLocation"
+                           Type="string" Value="[InstallFolder]" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="Browser" Title="$(var.ProductName)" Level="1">
+      <ComponentGroupRef Id="BrowserFiles" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Product>
+</Wix>
