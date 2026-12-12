@@ -46,6 +46,10 @@ cd ../..
 ./build.sh # Attempts the full build process on the last esr version pulled by fetch-esr.sh
 ```
 
+On Windows x64, use `./build.sh --msi` to also produce a per-machine installer
+for `C:\Program Files\DenBrowser`. See [Building the Windows MSI](docs/windows-msi.md)
+for .NET and WiX 7 setup, packaging an existing build, and release checks.
+
 ---
 
 ## Project structure
@@ -852,9 +856,13 @@ address. `den:` links inside web pages are not handled: the locked
 `network.protocol-handler.external-default` pref stops DenBrowser handing
 unknown schemes back to Windows.
 
-**Registering the scheme.** Registration is Windows registry state, so it
-belongs in deployment rather than the build. From an elevated shell on each
-workstation, or as an Intune/SCCM script:
+**Registering the scheme.** The [Windows MSI](docs/windows-msi.md#den-links)
+registers `den:` for all users and removes the registration on uninstall.
+It leaves a different handler in place. Per-user overrides still take
+precedence. No separate script is needed for an MSI installation.
+
+For deployments without the MSI, run the following from an elevated shell
+on each workstation or as an Intune/SCCM script:
 
 ```powershell
 .\scripts\register-den-protocol.ps1 -BrowserPath 'C:\Program Files\DenBrowser\denbrowser.exe'

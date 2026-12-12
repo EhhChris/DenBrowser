@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # build.sh — Orchestrate a full DenBrowser build from scratch
-# Usage: ./build.sh [--skip-fetch] [--skip-patches] [--skip-patch N]... [--jobs N] [--dev]
+# Usage: ./build.sh [--skip-fetch] [--skip-patches] [--skip-patch N]... [--jobs N] [--dev] [--msi]
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,6 +12,8 @@ SKIP_FETCH=0
 SKIP_PATCHES=0
 SKIP_PATCH_ARGS=()
 DEV_MODE=0
+BUILD_MSI=0
+MSI_REVISION=""
 REFRESH_WINDOWS_APP_RESOURCES=0
 FF_VERSION=""
 TARBALL_PATH=""
@@ -24,10 +26,14 @@ while [[ $# -gt 0 ]]; do
         --skip-patch)   SKIP_PATCH_ARGS+=(--skip-patch "$2"); shift ;;
         --jobs)         JOBS="$2"; shift ;;
         --dev)          DEV_MODE=1 ;;
+        --msi)          BUILD_MSI=1 ;;
+        --msi-revision) MSI_REVISION="${2:?--msi-revision requires a number from 0 to 99}"; shift ;;
         --ffversion)    FF_VERSION="$2"; shift ;;
         --tarball)      TARBALL_PATH="$2"; shift ;;
         -h|--help)
-            echo "Usage: $0 [--skip-fetch] [--skip-patches] [--skip-patch N]... [--jobs N] [--dev] [--ffversion X.Y.Z] [--tarball PATH]"
+            echo "Usage: $0 [--skip-fetch] [--skip-patches] [--skip-patch N]... [--jobs N] [--dev] [--msi [--msi-revision N]] [--ffversion X.Y.Z] [--tarball PATH]"
+            echo "  --msi             Also build an unsigned Windows x64 MSI in build/msi/."
+            echo "  --msi-revision N  Release number within this ESR patch (0-99, default 0)."
             echo "  --skip-patch N    Skip patch N (by number, e.g. 6 for 006-attest-requests.patch)."
             echo "                    Repeatable: --skip-patch 6 --skip-patch 8"
             echo "                    Production requires patch 17; use --dev to skip it."
@@ -54,6 +60,17 @@ fi
 
 if [[ -n "$TARBALL_PATH" && ! -f "$TARBALL_PATH" ]]; then
     echo "[build] ERROR: Tarball not found: $TARBALL_PATH" >&2
+    exit 1
+fi
+
+if [[ $BUILD_MSI -eq 1 ]]; then
+    MSI_ARGS=(--revision "${MSI_REVISION:-0}")
+    if [[ $DEV_MODE -eq 1 ]]; then
+        MSI_ARGS+=(--dev)
+    fi
+    python3 "$SCRIPTS_DIR/package_msi.py" "${MSI_ARGS[@]}" --check
+elif [[ -n "$MSI_REVISION" ]]; then
+    echo "[build] ERROR: --msi-revision requires --msi." >&2
     exit 1
 fi
 
@@ -742,6 +759,11 @@ if [[ -n "$PREF_DIR" ]]; then
 else
     echo "[build] WARNING: No build output found at $APP_BUNDLE or $DIST_BIN — skipping runtime configuration install"
     echo "[build]          Run a full build first, or check MOZ_OBJDIR in mozconfig."
+fi
+
+# Package only after the effective policies and any dev AutoConfig files exist.
+if [[ $BUILD_MSI -eq 1 ]]; then
+    python3 "$SCRIPTS_DIR/package_msi.py" "${MSI_ARGS[@]}"
 fi
 
 echo ""
