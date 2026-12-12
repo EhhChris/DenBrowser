@@ -74,9 +74,21 @@ when both succeed. If validation fails, any previous MSI stays in place.
 
 The installer never needs the source `site-config.json` or private key files.
 It installs for all users in the native 64-bit Program Files folder, normally
-`C:\Program Files\DenBrowser`, and adds a Start menu shortcut. Registration of
-the [optional den: link handler](../README.md#opening-links-from-other-applications-den-links)
-remains a separate deployment step.
+`C:\Program Files\DenBrowser`, and adds a Start menu shortcut.
+
+## Den links
+
+Both MSI variants register [`den:` links](../README.md#opening-links-from-other-applications-den-links)
+for all users under `HKLM\SOFTWARE\Classes\den`. The installer uses the installed
+executable path and the existing launcher arguments `-osint -url "%1"`. No
+PowerShell deployment script or extra build dependency is required.
+
+The MSI checks the machine registration during install, repair, upgrade and
+uninstall. It manages a free scheme or matching DenBrowser values, including
+a matching registration created by `scripts/register-den-protocol.ps1`.
+Uninstall removes those values. If another program owns the command or the
+registration conflicts, the MSI leaves it alone and the browser installation
+can proceed. Per-user registrations take precedence and remain untouched.
 
 ## Upgrades
 
@@ -112,12 +124,22 @@ msiexec.exe /i ".\DenBrowser-153.9.0-x64.msi" /qn /norestart /L*v ".\install.log
 1. Confirm the Start menu launches `C:\Program Files\DenBrowser\denbrowser.exe`.
    Compare the SHA-256 of the installed `distribution\policies.json` with the
    corresponding Step 6 file. Check the AutoConfig files against the table above.
-2. Install the next revision with the same command and its new filename.
+2. Check the default value of `HKLM\SOFTWARE\Classes\den\shell\open\command`.
+   Expect `"C:\Program Files\DenBrowser\denbrowser.exe" -osint -url "%1"`.
+   From a **non-elevated** PowerShell session without a per-user override,
+   run `Start-Process 'den:https://example.com/'` with a URL allowed by your
+   site policy. Check that DenBrowser opens the wrapped URL.
+3. Install the next revision with the same command and its new filename.
    Confirm there is one Installed Apps entry and the new policy is present.
-   Verify that the older MSI and an opposite-mode MSI are rejected.
-3. Uninstall with the **currently installed** MSI. Verify that the shortcut
-   and package-owned files were removed.
+   Check the link again. Verify that the older MSI and an opposite-mode
+   MSI are rejected.
+4. Uninstall with the **currently installed** MSI. Verify that the shortcut,
+   package-owned files and DenBrowser protocol values were removed.
 
 ```powershell
 msiexec.exe /x ".\DenBrowser-153.9.1-x64.msi" /qn /norestart /L*v ".\uninstall.log"
 ```
+
+Repeat with a different handler registered before installation, then with
+one that takes over after installation. In both cases verify that repair,
+upgrade and uninstall preserve the other handler's registry values.

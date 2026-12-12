@@ -50,6 +50,52 @@ class WixTests(unittest.TestCase):
         excluded = {item.get("Files") for item in feature.findall("Files/Exclude", ns)}
         self.assertIn(exe.get("Source"), excluded)
 
+    def test_den_protocol_matches_the_windows_launcher(self):
+        ns = {"": "http://wixtoolset.org/schemas/v4/wxs"}
+        doc = ElementTree.parse(msi.WXS)
+        root = doc.find(".//Component[@Id='BrowserExe']/RegistryKey", ns)
+        self.assertEqual(root.attrib, {"Root": "HKLM", "Key": "$(DenKey)"})
+        self.assertIn(r'<?define DenKey="SOFTWARE\Classes\den" ?>', msi.WXS.read_text())
+        values = root.findall("RegistryValue", ns)
+        # The registry actions are conditional, so unrelated rows would be
+        # skipped too. Revisit the guard before adding any other registration.
+        self.assertEqual(doc.findall(".//RegistryValue", ns), values)
+        self.assertTrue(all(v.get("Type") == "string" for v in values))
+        self.assertEqual({(v.get("Key"), v.get("Name")): v.get("Value") for v in values}, {
+            (None, None): "URL:DenBrowser Link",
+            (None, "URL Protocol"): "",
+            ("DefaultIcon", None): "[DenIcon]",
+            (r"shell\open\command", None): "[DenCommand]",
+        })
+        command = doc.find(".//SetProperty[@Id='DenCommand']", ns)
+        self.assertEqual(command.get("After"), "CostFinalize")
+        self.assertEqual(command.get("Value"), '"[InstallFolder]denbrowser.exe" -osint -url "%1"')
+        icon = doc.find(".//SetProperty[@Id='DenIcon']", ns)
+        self.assertEqual(icon.get("Value"), "[InstallFolder]denbrowser.exe,0")
+
+    def test_den_protocol_checks_ownership_on_write_and_removal(self):
+        ns = {"": "http://wixtoolset.org/schemas/v4/wxs"}
+        doc = ElementTree.parse(msi.WXS)
+        for action in ("WriteRegistryValues", "RemoveRegistryValues"):
+            step = doc.find(f".//InstallExecuteSequence/{action}", ns)
+            self.assertEqual(step.get("Condition"), "ManageDenProtocol")
+        guard = doc.find(".//SetProperty[@Id='ManageDenProtocol']", ns)
+        self.assertEqual(guard.get("Value"), "1")
+        condition = " ".join(guard.get("Condition").split())
+        for prop, key, name, expected in [
+            ("DEN_COMMAND", r"$(DenKey)\shell\open\command", None, "DEN_COMMAND ~= DenCommand"),
+            ("DEN_DELEGATE", r"$(DenKey)\shell\open\command", "DelegateExecute", "NOT DEN_DELEGATE"),
+            ("DEN_DESCRIPTION", "$(DenKey)", None, 'DEN_DESCRIPTION = "URL:DenBrowser Link"'),
+            ("DEN_MARKER", "$(DenKey)", "URL Protocol", "NOT DEN_MARKER"),
+            ("DEN_ICON", r"$(DenKey)\DefaultIcon", None, "DEN_ICON ~= DenIcon"),
+        ]:
+            with self.subTest(prop=prop):
+                search = doc.find(f".//Property[@Id='{prop}'][@Secure='yes']/RegistrySearch", ns)
+                self.assertEqual((search.get("Key"), search.get("Name")), (key, name))
+                self.assertEqual((search.get("Root"), search.get("Bitness"), search.get("Type")),
+                                 ("HKLM", "always64", "raw"))
+                self.assertIn(expected, condition)
+
     def test_private_font_has_a_neutral_language_when_present(self):
         ns = {"": "http://wixtoolset.org/schemas/v4/wxs"}
         doc = ElementTree.parse(msi.WXS)

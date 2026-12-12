@@ -25,6 +25,10 @@
             Message="An equal or newer version of [ProductName] is already installed." />
     <InstallExecuteSequence>
       <RemoveExistingProducts After="InstallInitialize" />
+      <!-- Only den: uses the Registry table. Guard both actions so a later
+           takeover also survives repair, upgrade and removal. -->
+      <WriteRegistryValues Condition="ManageDenProtocol" />
+      <RemoveRegistryValues Condition="ManageDenProtocol" />
     </InstallExecuteSequence>
 
     <!-- Both variants own the same files. Never upgrade production to a dev build. -->
@@ -33,6 +37,35 @@
     </Upgrade>
     <Launch Condition="Installed OR NOT OTHER_VARIANT"
             Message="Uninstall the other DenBrowser variant first." />
+
+    <!-- Match scripts/register-den-protocol.ps1 in the native machine view.
+         Leave user overrides and other applications' registrations alone. -->
+    <?define DenKey="SOFTWARE\Classes\den" ?>
+    <Property Id="DEN_COMMAND" Secure="yes">
+      <RegistrySearch Id="DenOpenCommand" Root="HKLM" Key="$(DenKey)\shell\open\command" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="DEN_DELEGATE" Secure="yes">
+      <RegistrySearch Id="DenDelegate" Root="HKLM" Key="$(DenKey)\shell\open\command" Name="DelegateExecute" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="DEN_DESCRIPTION" Secure="yes">
+      <RegistrySearch Id="DenDescription" Root="HKLM" Key="$(DenKey)" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="DEN_MARKER" Secure="yes">
+      <RegistrySearch Id="DenMarker" Root="HKLM" Key="$(DenKey)" Name="URL Protocol" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="DEN_ICON" Secure="yes">
+      <RegistrySearch Id="DenDefaultIcon" Root="HKLM" Key="$(DenKey)\DefaultIcon" Type="raw" Bitness="always64" />
+    </Property>
+
+    <!-- Use the resolved directory after costing. A file reference can be
+         empty during maintenance if the file has no scheduled action. -->
+    <SetProperty Id="DenCommand" After="CostFinalize" Sequence="execute"
+                 Value='"[InstallFolder]denbrowser.exe" -osint -url "%1"' />
+    <SetProperty Id="DenIcon" After="SetDenCommand" Sequence="execute" Value="[InstallFolder]denbrowser.exe,0" />
+    <SetProperty Id="ManageDenProtocol" After="SetDenIcon" Sequence="execute" Value="1"
+                 Condition='NOT DEN_DELEGATE AND NOT DEN_MARKER AND (NOT DEN_COMMAND OR DEN_COMMAND ~= DenCommand)
+                            AND (NOT DEN_DESCRIPTION OR DEN_DESCRIPTION = "URL:DenBrowser Link")
+                            AND (NOT DEN_ICON OR DEN_ICON ~= DenIcon)' />
 
     <Icon Id="DenBrowser.exe" SourceFile="$(Payload)\denbrowser.exe" />
     <Property Id="ARPPRODUCTICON" Value="DenBrowser.exe" />
@@ -44,6 +77,12 @@
             <Shortcut Id="BrowserShortcut" Directory="ProgramMenuFolder" Name="$(ProductName)"
                       Advertise="yes" WorkingDirectory="InstallFolder" Icon="DenBrowser.exe" />
           </File>
+          <RegistryKey Root="HKLM" Key="$(DenKey)">
+            <RegistryValue Type="string" Value="URL:DenBrowser Link" />
+            <RegistryValue Type="string" Name="URL Protocol" Value="" />
+            <RegistryValue Type="string" Key="DefaultIcon" Value="[DenIcon]" />
+            <RegistryValue Type="string" Key="shell\open\command" Value="[DenCommand]" />
+          </RegistryKey>
         </Component>
       </Directory>
     </StandardDirectory>
