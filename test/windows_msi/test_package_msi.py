@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 import unittest
 from unittest import mock
+from xml.etree import ElementTree
 
 from scripts import package_msi as msi
 
@@ -35,6 +36,35 @@ class WixTests(unittest.TestCase):
         self.output = Path(temp.name) / "output"
         self.output.mkdir()
 
+    def test_start_menu_shortcut_belongs_to_executable_key_path(self):
+        ns = {"": "http://wixtoolset.org/schemas/v4/wxs"}
+        doc = ElementTree.parse(msi.WXS)
+        component = doc.find(".//Component[@Id='BrowserExe']", ns)
+        exe = component.find("File[@KeyPath='yes']", ns)
+        self.assertEqual(exe.get("Source"), r"$(Payload)\denbrowser.exe")
+        shortcut = exe.find("Shortcut[@Directory='ProgramMenuFolder']", ns)
+        self.assertEqual(shortcut.get("Advertise"), "yes")
+        self.assertNotIn("Target", shortcut.attrib)
+        feature = doc.find(".//Feature[@Id='Browser']", ns)
+        self.assertIsNotNone(feature.find("ComponentRef[@Id='BrowserExe']", ns))
+        excluded = {item.get("Files") for item in feature.findall("Files/Exclude", ns)}
+        self.assertIn(exe.get("Source"), excluded)
+
+    def test_private_font_has_a_neutral_language_when_present(self):
+        ns = {"": "http://wixtoolset.org/schemas/v4/wxs"}
+        doc = ElementTree.parse(msi.WXS)
+        font = doc.find(".//File[@Source='$(EmojiFont)']", ns)
+        self.assertEqual(font.get("DefaultLanguage"), "0")
+        self.assertEqual(font.get("Subdirectory"), "fonts")
+        self.assertIsNotNone(doc.find(".//Files/Exclude[@Files='$(EmojiFont)']", ns))
+        path = self.stage / "fonts/TwemojiMozilla.ttf"
+        path.parent.mkdir()
+        path.write_bytes(b"test font")
+        with mock.patch.object(msi.subprocess, "run", side_effect=subprocess.CalledProcessError(1, [])) as cli:
+            with self.assertRaises(subprocess.CalledProcessError):
+                msi.build_msi(self.stage, False, 0, self.output)
+        self.assertIn(f"EmojiFont={path.resolve()}", cli.call_args.args[0])
+
     def test_build_and_validate_with_local_tool(self):
         def run(args, *, cwd, check):
             self.assertEqual(cwd, msi.ROOT)
@@ -44,6 +74,7 @@ class WixTests(unittest.TestCase):
             if args[5] == "build":
                 self.assertEqual(args[args.index("-arch") + 1], "x64")
                 self.assertIn(f"Payload={self.stage.resolve()}", args)
+                self.assertNotIn("-sw1101", args)
                 self.assertIn("Dev=1", args)
                 self.assertIn("Version=153.9.2", args)
                 self.assertIn(msi.WXS, args)

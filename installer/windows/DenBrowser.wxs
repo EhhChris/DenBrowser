@@ -39,18 +39,26 @@
     <Property Id="ARPNOMODIFY" Value="1" />
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="InstallFolder" Name="DenBrowser">
-        <Component Id="StartMenu" Guid="*">
-          <Shortcut Id="BrowserShortcut" Directory="ProgramMenuFolder" Name="$(ProductName)"
-                    Target="[InstallFolder]denbrowser.exe" WorkingDirectory="InstallFolder"
-                    Icon="DenBrowser.exe" />
-          <RegistryValue Root="HKLM" Key="Software\DenBrowser\Installer" Name="InstallLocation"
-                         Type="string" Value="[InstallFolder]" KeyPath="yes" />
+        <Component Id="BrowserExe" Guid="*">
+          <File Id="DenBrowserExe" Source="$(Payload)\denbrowser.exe" KeyPath="yes">
+            <Shortcut Id="BrowserShortcut" Directory="ProgramMenuFolder" Name="$(ProductName)"
+                      Advertise="yes" WorkingDirectory="InstallFolder" Icon="DenBrowser.exe" />
+          </File>
         </Component>
       </Directory>
     </StandardDirectory>
     <Feature Id="Browser" Title="$(ProductName)" Level="1">
-      <Files Directory="InstallFolder" Include="$(Payload)\**" />
-      <ComponentRef Id="StartMenu" />
+      <ComponentRef Id="BrowserExe" />
+      <?ifdef EmojiFont ?>
+        <!-- Keep the language-neutral font private to the browser. -->
+        <File Directory="InstallFolder" Subdirectory="fonts" Source="$(EmojiFont)" DefaultLanguage="0" />
+      <?endif?>
+      <Files Directory="InstallFolder" Include="$(Payload)\**">
+        <Exclude Files="$(Payload)\denbrowser.exe" />
+        <?ifdef EmojiFont ?>
+          <Exclude Files="$(EmojiFont)" />
+        <?endif?>
+      </Files>
     </Feature>
   </Package>
 </Wix>

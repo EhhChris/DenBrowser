@@ -99,12 +99,16 @@ def build_msi(payload, dev, revision, output):
     name = "DenBrowser-Dev" if dev else "DenBrowser"
     dest = output / f"{name}-{version}-x64.msi"
     output.mkdir(parents=True, exist_ok=True)
+    font = payload.resolve() / "fonts/TwemojiMozilla.ttf"
+    # WIX1101 reports use of an explicit language fallback. Twemoji has a
+    # version but no language resource, so its neutral LANGID is intentional.
+    font_args = ["-d", f"EmojiFont={font}", "-sw1101"] if font.is_file() else []
     with tempfile.TemporaryDirectory(dir=output) as work:
         candidate = Path(work).resolve() / dest.name
         subprocess.run([
             *WIX, "build", "-arch", "x64", "-dcl", "mszip",
             "-d", f"Payload={payload.resolve()}", "-d", f"Dev={int(dev)}",
-            "-d", f"Version={version}", WXS, "-o", candidate,
+            "-d", f"Version={version}", *font_args, WXS, "-o", candidate,
         ], cwd=ROOT, check=True)
         # The WiX CLI runs ICE validation separately from compilation.
         subprocess.run([*WIX, "msi", "validate", candidate], cwd=ROOT, check=True)
