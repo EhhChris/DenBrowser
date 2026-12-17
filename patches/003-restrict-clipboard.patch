@@ -41,12 +41,14 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   suppresses the OS write. This avoids shadow-DOM duplication from manual
 #   selection encoding.
 #
-#   Paste on an allowlisted site sets gDenServePasteFromInternal in
-#   FireClipboardEvent. nsClipboardProxy fetches the parent-held value through
-#   synchronous IPC. If an external application has changed the OS clipboard
-#   sequence number, the internal value is cleared and Firefox falls through to
-#   the normal OS clipboard path, allowing external data to flow in without
-#   exposing DenBrowser-internal data outside the browser.
+#   Paste on an allowlisted site is served by ContentParent's clipboard read
+#   handlers, which substitute the parent-held text, advertised as text/plain
+#   only, when the requesting document's principal host is listed. Nothing
+#   else returns it to a content process. If an external application has
+#   changed the OS clipboard sequence number, the internal value is cleared and
+#   Firefox falls through to the normal OS clipboard path, allowing external
+#   data to flow in without exposing DenBrowser-internal data outside the
+#   browser.
 #
 # BLOCKED-ACTION FEEDBACK:
 #
@@ -66,6 +68,13 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   Parent-chrome context-menu copy actions, including regular and canvas image
 #   copying, notify directly before transferable, canvas, actor, or clipboard
 #   work. Patch 004 owns the shared non-modal per-tab notification.
+#
+# PASTE EVENT:
+#
+#   `paste` is dispatched to content even though
+#   dom.event.clipboardevents.enabled is locked false: editors that insert
+#   pasted content from that event and discard native DOM edits cannot paste
+#   without it. `copy` and `cut` events stay suppressed.
 #
 # RELATIONSHIP TO PREFS:
 #
@@ -423,10 +432,10 @@ index 7e94d5c5ba54..56ad5aa89ba8 100644
    //  this might add some ugly JS dependencies?
  
 diff --git a/dom/base/nsCopySupport.cpp b/dom/base/nsCopySupport.cpp
-index ed0e4980760a..4b785ae2756b 100644
+index ed0e4980760a..50735c372ba7 100644
 --- a/dom/base/nsCopySupport.cpp
 +++ b/dom/base/nsCopySupport.cpp
-@@ -67,6 +67,40 @@ static NS_DEFINE_CID(kCClipboardCID, NS_CLIPBOARD_CID);
+@@ -67,6 +67,35 @@ static NS_DEFINE_CID(kCClipboardCID, NS_CLIPBOARD_CID);
  static NS_DEFINE_CID(kCTransferableCID, NS_TRANSFERABLE_CID);
  static NS_DEFINE_CID(kHTMLConverterCID, NS_HTMLFORMATCONVERTER_CID);
  
@@ -440,11 +449,6 @@ index ed0e4980760a..4b785ae2756b 100644
 +// ── DEN END: CLIPBOARD_SITES ──
 +
 +// clang-format on
-+
-+// Set by FireClipboardEvent on paste in a listed site; read by
-+// nsClipboardProxy::GetDataSnapshotSync to trigger the IPC path to the
-+// parent-process internal clipboard (ContentParent::gDenParentClipText).
-+bool gDenServePasteFromInternal = false;
 +
 +static bool DenClipHostMatch(const nsACString& aHost, const char* aPat) {
 +  nsDependentCString pat(aPat);
@@ -467,7 +471,7 @@ index ed0e4980760a..4b785ae2756b 100644
  // copy string data onto the transferable
  static nsresult AppendString(nsITransferable* aTransferable,
                               const nsAString& aString, const char* aFlavor);
-@@ -839,6 +873,30 @@ bool nsCopySupport::FireClipboardEvent(
+@@ -839,10 +868,37 @@ bool nsCopySupport::FireClipboardEvent(
    BrowsingContext* bc = piWindow->GetBrowsingContext();
    const bool chromeShell = bc && bc->IsChrome();
  
@@ -498,29 +502,14 @@ index ed0e4980760a..4b785ae2756b 100644
    // next, fire the cut, copy or paste event
    bool doDefault = true;
    RefPtr<DataTransfer> clipboardData;
-@@ -899,6 +957,22 @@ bool nsCopySupport::FireClipboardEvent(
-     if (aActionTaken) {
-       *aActionTaken = true;
-     }
-+    // DenBrowser: set the serve-from-internal flag right before returning so
-+    // the editor's clipboard read (which happens synchronously after we return
-+    // doDefault=true) is intercepted by nsClipboardProxy.  Placed here rather
-+    // than inside the chromeShell/clipboardevents block above so it runs even
-+    // when dom.event.clipboardevents.enabled is locked false.  Reset first so
-+    // each paste starts from a clean state.
-+    gDenServePasteFromInternal = false;
-+    if (doDefault && kDenClipboardSites[0]) {
-+      nsAutoCString host;
-+      if (nsIURI* uri = doc->GetDocumentURI()) {
-+        uri->GetHost(host);
-+      }
-+      if (DenClipSiteAllowed(host)) {
-+        gDenServePasteFromInternal = true;
-+      }
-+    }
-     return doDefault;
-   }
- 
+-  if (chromeShell || StaticPrefs::dom_event_clipboardevents_enabled()) {
++  // DenBrowser: always dispatch `paste`. Editors that insert pasted content
++  // from this event and discard native DOM edits cannot paste without it.
++  if (chromeShell || StaticPrefs::dom_event_clipboardevents_enabled() ||
++      originalEventMessage == ePaste) {
+     MOZ_ASSERT_IF(aDataTransfer,
+                   aDataTransfer->GetParentObject() == doc->GetScopeObject());
+     MOZ_ASSERT_IF(aDataTransfer, (aDataTransfer->GetEventMessage() == ePaste) &&
 diff --git a/dom/events/Clipboard.cpp b/dom/events/Clipboard.cpp
 index 6fff861948ab..a8b139f87c04 100644
 --- a/dom/events/Clipboard.cpp
@@ -556,7 +545,7 @@ index 6fff861948ab..a8b139f87c04 100644
    RefPtr<nsGlobalWindowInner> owner = GetOwnerWindow();
    RefPtr<Promise> p = dom::Promise::Create(owner, aRv);
 diff --git a/dom/ipc/ContentParent.cpp b/dom/ipc/ContentParent.cpp
-index e46f84904f0b..befcfc04728b 100644
+index e46f84904f0b..f7db5ebc7a1a 100644
 --- a/dom/ipc/ContentParent.cpp
 +++ b/dom/ipc/ContentParent.cpp
 @@ -135,6 +135,8 @@
@@ -568,7 +557,7 @@ index e46f84904f0b..befcfc04728b 100644
  #ifdef MOZ_WMF
  #  include "mozilla/glean/DomMediaPlatformsWmfMetrics.h"
  #endif
-@@ -3228,10 +3230,113 @@ void ContentParent::OnVarChanged(const nsTArray<GfxVarUpdate>& aVar) {
+@@ -3228,10 +3230,107 @@ void ContentParent::OnVarChanged(const nsTArray<GfxVarUpdate>& aVar) {
    (void)SendVarUpdate(aVar);
  }
  
@@ -602,8 +591,8 @@ index e46f84904f0b..befcfc04728b 100644
 +}
 +
 +// Parent-process globals for the DenBrowser internal clipboard.
-+// Set in RecvSetClipboard when a listed-site copy arrives; read in
-+// RecvGetDenInternalClipboard when a listed-site paste requests data.
++// Set in RecvSetClipboard when a listed-site copy arrives; read by the
++// clipboard read handlers when a listed-site paste requests data.
 +static nsString gDenParentClipText;
 +static bool gDenParentClipHasData = false;
 +// OS clipboard sequence number recorded at copy time.  A change on retrieval
@@ -614,12 +603,8 @@ index e46f84904f0b..befcfc04728b 100644
 +// requester instead of consulting the OS clipboard.  Used by the
 +// RecvGetClipboard* intercepts: listed-site requesters get the internal text;
 +// non-listed requesters fall through to the (now-suppressed) OS clipboard.
-+// This intercept exists at the parent level because the editor pre-fetches
-+// the clipboard via DataTransfer::CacheExternalClipboardFormats during the
-+// DataTransfer constructor — which runs BEFORE FireClipboardEvent sets the
-+// gDenServePasteFromInternal flag — so the content-side flag-gated intercept
-+// in nsClipboardProxy misses the very first paste in a new tab.  The
-+// principal check here covers that path regardless of flag timing.
++// These handlers are the only route by which the internal text reaches a
++// content process.
 +static bool DenServeInternalClipboardFor(WindowGlobalParent* aRequester) {
 +  if (!kDenClipboardSites[0] || !aRequester || !gDenParentClipHasData) {
 +    return false;
@@ -649,12 +634,10 @@ index e46f84904f0b..befcfc04728b 100644
 +  return true;
 +}
 +
-+// Build a transferable containing gDenParentClipText, with each requested
-+// flavor registered (via AddDataFlavor) and set to the same text data.
-+// AddDataFlavor must run before SetTransferData so
-+// FlavorsTransferableCanExport — used by ClipboardPopulatedDataSnapshot's
-+// constructor to populate mFlavors — sees every flavor.  Without that, the
-+// snapshot's GetDataSync strict flavor check fails for every editor read.
++// Build a transferable holding gDenParentClipText as text/plain, the only
++// flavor the internal clipboard has, when the request includes it. Claiming
++// other flavors breaks paste: a file flavor hides the text from page script,
++// and editors take their first preferred flavor, which plain text is not.
 +static nsresult DenBuildInternalTransferable(
 +    const nsTArray<nsCString>& aTypes, nsITransferable** aOutTransferable) {
 +  nsresult rv;
@@ -662,13 +645,13 @@ index e46f84904f0b..befcfc04728b 100644
 +      do_CreateInstance("@mozilla.org/widget/transferable;1", &rv);
 +  if (NS_FAILED(rv) || !trans) return NS_ERROR_FAILURE;
 +  trans->Init(nullptr);
-+  nsCOMPtr<nsISupportsString> str =
-+      do_CreateInstance("@mozilla.org/supports-string;1");
-+  if (!str) return NS_ERROR_FAILURE;
-+  str->SetData(gDenParentClipText);
-+  for (const auto& flavor : aTypes) {
-+    trans->AddDataFlavor(flavor.get());
-+    trans->SetTransferData(flavor.get(), str);
++  if (aTypes.Contains(nsLiteralCString(kTextMime))) {
++    nsCOMPtr<nsISupportsString> str =
++        do_CreateInstance("@mozilla.org/supports-string;1");
++    if (!str) return NS_ERROR_FAILURE;
++    str->SetData(gDenParentClipText);
++    trans->AddDataFlavor(kTextMime);
++    trans->SetTransferData(kTextMime, str);
 +  }
 +  trans.forget(aOutTransferable);
 +  return NS_OK;
@@ -683,7 +666,7 @@ index e46f84904f0b..befcfc04728b 100644
    // aRequestingPrincipal is allowed to be nullptr here.
  
    if (!ValidatePrincipal(aTransferable.dataPrincipal(),
-@@ -3259,6 +3364,57 @@ mozilla::ipc::IPCResult ContentParent::RecvSetClipboard(
+@@ -3259,6 +3358,57 @@ mozilla::ipc::IPCResult ContentParent::RecvSetClipboard(
    if (!aRequestingWindowContext.IsDiscarded()) {
      window = aRequestingWindowContext.get_canonical();
    }
@@ -741,7 +724,7 @@ index e46f84904f0b..befcfc04728b 100644
    clipboard->SetData(trans, nullptr, aWhichClipboard, window);
    return IPC_OK();
  }
-@@ -3311,6 +3467,22 @@ nsresult ContentParent::GetClipboardDataInternal(
+@@ -3311,6 +3461,22 @@ nsresult ContentParent::GetClipboardDataInternal(
      return NS_ERROR_ILLEGAL_VALUE;
    }
  
@@ -764,52 +747,7 @@ index e46f84904f0b..befcfc04728b 100644
    nsresult rv;
    nsCOMPtr<nsIClipboard> clipboard(do_GetService(kCClipboardCID, &rv));
    if (NS_FAILED(rv)) {
-@@ -3405,9 +3577,64 @@ mozilla::ipc::IPCResult ContentParent::RecvEmptyClipboard(
-   return IPC_OK();
- }
- 
-+// ── DenBrowser cross-process internal clipboard handlers
-+// ──────────────────────
-+mozilla::ipc::IPCResult ContentParent::RecvSetDenInternalClipboard(
-+    const nsString& aText) {
-+  // Fallback path: content process can also set the internal clipboard directly
-+  // (e.g. if RecvSetClipboard was not triggered).  RecvSetClipboard is the
-+  // primary capture path since Firefox 140 with Fission.
-+  gDenParentClipText = aText;
-+  gDenParentClipHasData = !aText.IsEmpty();
-+  if (nsCOMPtr<nsIClipboard> cb = do_GetService(kCClipboardCID)) {
-+    nsBaseClipboard* base = static_cast<nsBaseClipboard*>(cb.get());
-+    auto result =
-+        base->GetNativeClipboardSequenceNumber(nsIClipboard::kGlobalClipboard);
-+    gDenParentCopySeqNum = result.unwrapOr(-1);
-+  }
-+  return IPC_OK();
-+}
-+
-+mozilla::ipc::IPCResult ContentParent::RecvGetDenInternalClipboard(
-+    nsString* aText, bool* aHasData) {
-+  // gDenParentCopySeqNum == -1 means GetNativeClipboardSequenceNumber failed
-+  // at copy time; skip the check to avoid a false-positive invalidation where
-+  // the copy-time call fails but the get-time call succeeds and returns a real
-+  // sequence number that doesn't match the -1 sentinel.
-+  if (gDenParentClipHasData && gDenParentCopySeqNum != -1) {
-+    if (nsCOMPtr<nsIClipboard> cb = do_GetService(kCClipboardCID)) {
-+      nsBaseClipboard* base = static_cast<nsBaseClipboard*>(cb.get());
-+      auto result = base->GetNativeClipboardSequenceNumber(
-+          nsIClipboard::kGlobalClipboard);
-+      if (result.isOk() && result.unwrap() != gDenParentCopySeqNum) {
-+        // External copy detected — invalidate so content process falls through
-+        // to the OS clipboard.
-+        gDenParentClipHasData = false;
-+        gDenParentClipText.Truncate();
-+      }
-+    }
-+  }
-+  *aText = gDenParentClipText;
-+  *aHasData = gDenParentClipHasData;
-+  return IPC_OK();
-+}
-+
+@@ -3408,6 +3574,19 @@ mozilla::ipc::IPCResult ContentParent::RecvEmptyClipboard(
  mozilla::ipc::IPCResult ContentParent::RecvClipboardHasType(
      nsTArray<nsCString>&& aTypes,
      const nsIClipboard::ClipboardType& aWhichClipboard, bool* aHasType) {
@@ -829,7 +767,7 @@ index e46f84904f0b..befcfc04728b 100644
    nsresult rv;
    nsCOMPtr<nsIClipboard> clipboard(do_GetService(kCClipboardCID, &rv));
    NS_ENSURE_SUCCESS(rv, IPC_OK());
-@@ -3507,6 +3734,23 @@ mozilla::ipc::IPCResult ContentParent::RecvGetClipboardDataSnapshot(
+@@ -3507,6 +3686,23 @@ mozilla::ipc::IPCResult ContentParent::RecvGetClipboardDataSnapshot(
          this, "attempt to paste into WindowContext loaded in another process");
    }
  
@@ -853,15 +791,12 @@ index e46f84904f0b..befcfc04728b 100644
    nsresult rv;
    // Retrieve clipboard
    nsCOMPtr<nsIClipboard> clipboard(do_GetService(kCClipboardCID, &rv));
-@@ -3544,6 +3788,27 @@ mozilla::ipc::IPCResult ContentParent::RecvGetClipboardDataSnapshotSync(
+@@ -3544,6 +3740,24 @@ mozilla::ipc::IPCResult ContentParent::RecvGetClipboardDataSnapshotSync(
          this, "attempt to paste into WindowContext loaded in another process");
    }
  
 +  // DenBrowser: serve from internal clipboard if the requester is a listed
-+  // site. This is the path the editor hits during
-+  // DataTransfer::CacheExternalClipboard Formats (called from the DataTransfer
-+  // constructor in PasteAsAction, BEFORE FireClipboardEvent sets the
-+  // gDenServePasteFromInternal flag).
++  // site. The paste DataTransfer constructor takes this path.
 +  if (aWhichClipboard == nsIClipboard::kGlobalClipboard &&
 +      DenServeInternalClipboardFor(requestingWindow)) {
 +    nsCOMPtr<nsITransferable> denTrans;
@@ -882,7 +817,7 @@ index e46f84904f0b..befcfc04728b 100644
    if (!clipboard) {
      *aRequestOrError = NS_ERROR_FAILURE;
 diff --git a/dom/ipc/ContentParent.h b/dom/ipc/ContentParent.h
-index b26c7320937a..d80e74d26d52 100644
+index b26c7320937a..0e38e882353f 100644
 --- a/dom/ipc/ContentParent.h
 +++ b/dom/ipc/ContentParent.h
 @@ -958,7 +958,8 @@ class ContentParent final : public PContentParent,
@@ -895,20 +830,8 @@ index b26c7320937a..d80e74d26d52 100644
  
    template <typename GetClipboardDataFunction>
    nsresult GetClipboardDataInternal(
-@@ -987,6 +988,11 @@ class ContentParent final : public PContentParent,
-       nsTArray<nsCString>&& aTypes,
-       const nsIClipboard::ClipboardType& aWhichClipboard, bool* aHasType);
- 
-+  // DenBrowser cross-process internal clipboard.
-+  mozilla::ipc::IPCResult RecvSetDenInternalClipboard(const nsString& aText);
-+  mozilla::ipc::IPCResult RecvGetDenInternalClipboard(nsString* aText,
-+                                                      bool* aHasData);
-+
-   mozilla::ipc::IPCResult RecvGetClipboardDataSnapshot(
-       nsTArray<nsCString>&& aTypes,
-       const nsIClipboard::ClipboardType& aWhichClipboard,
 diff --git a/dom/ipc/PContent.ipdl b/dom/ipc/PContent.ipdl
-index f180d5e91a54..ff7efa855eba 100644
+index f180d5e91a54..2620ec8f4bbc 100644
 --- a/dom/ipc/PContent.ipdl
 +++ b/dom/ipc/PContent.ipdl
 @@ -1241,7 +1241,9 @@ parent:
@@ -922,36 +845,6 @@ index f180d5e91a54..ff7efa855eba 100644
  
      // Given a list of supported types, returns the clipboard data for the
      // first type that matches.
-@@ -1279,6 +1281,14 @@ parent:
-     sync ClipboardHasType(nsCString[] aTypes, ClipboardType aWhichClipboard)
-         returns (bool hasType);
- 
-+    // DenBrowser: cross-process internal clipboard (listed sites only).
-+    // Both messages are sync: SetDenInternalClipboard must be sync to avoid a
-+    // race where an async SET from the copy-side process hasn't reached the
-+    // parent before a sync GET fires from the paste-side process.
-+    sync SetDenInternalClipboard(nsString aText);
-+    sync GetDenInternalClipboard()
-+        returns (nsString aText, bool aHasData);
-+
-     /**
-      * Notify the parent that the child has started a clipboard write request,
-      * and that the data will be sent over another IPC message once it is ready.
-diff --git a/ipc/ipdl/sync-messages.ini b/ipc/ipdl/sync-messages.ini
-index d56225567094..57e5f4d3a495 100644
---- a/ipc/ipdl/sync-messages.ini
-+++ b/ipc/ipdl/sync-messages.ini
-@@ -108,6 +108,10 @@ description = Legacy synchronous clipboard API
- description = Legacy synchronous clipboard API
- [PContent::GetClipboardDataSnapshotSync]
- description = Legacy synchronous clipboard API
-+[PContent::SetDenInternalClipboard]
-+description = DenBrowser internal clipboard: stores copy text in parent process; must be sync to prevent a race with GetDenInternalClipboard from a different content process
-+[PContent::GetDenInternalClipboard]
-+description = DenBrowser internal clipboard: retrieves copy text from parent process for listed-site paste intercept
- 
- # The rest
- [PHeapSnapshotTempFileHelper::OpenHeapSnapshotTempFile]
 diff --git a/toolkit/actors/DenBrowserClipboardChild.sys.mjs b/toolkit/actors/DenBrowserClipboardChild.sys.mjs
 new file mode 100644
 index 000000000000..9b646bf00f6b
@@ -1129,20 +1022,10 @@ index 6c6474f1ed1b..a203b5dd8722 100644
    if (NS_FAILED(rv)) {
      // Set mDoingDrag so that EndDragSession cleans up and sends the dragend
 diff --git a/widget/nsClipboardProxy.cpp b/widget/nsClipboardProxy.cpp
-index a3c51c8ebd6e..7eacf5beb91f 100644
+index a3c51c8ebd6e..9f4ee4835911 100644
 --- a/widget/nsClipboardProxy.cpp
 +++ b/widget/nsClipboardProxy.cpp
-@@ -18,6 +18,9 @@
- #include "nsArrayUtils.h"
- #include "nsBaseClipboard.h"
- #include "nsIContentAnalysis.h"
-+// DenBrowser: gDenServePasteFromInternal is defined in nsCopySupport.cpp (same
-+// content-process binary); externs here so nsClipboardProxy can read it.
-+extern bool gDenServePasteFromInternal;
- #include "nsISupportsPrimitives.h"
- #include "nsCOMPtr.h"
- #include "nsComponentManagerUtils.h"
-@@ -46,8 +49,12 @@ nsClipboardProxy::SetData(nsITransferable* aTransferable,
+@@ -46,8 +46,12 @@ nsClipboardProxy::SetData(nsITransferable* aTransferable,
    IPCTransferable ipcTransferable;
    nsContentUtils::TransferableToIPCTransferable(aTransferable, &ipcTransferable,
                                                  false, nullptr);
@@ -1156,89 +1039,3 @@ index a3c51c8ebd6e..7eacf5beb91f 100644
    return NS_OK;
  }
  
-@@ -68,6 +75,33 @@ NS_IMETHODIMP
- nsClipboardProxy::GetData(nsITransferable* aTransferable,
-                           nsIClipboard::ClipboardType aWhichClipboard,
-                           mozilla::dom::WindowContext* aWindowContext) {
-+  // DenBrowser: serve from parent-process internal clipboard if a listed site
-+  // is pasting.  Data lives in ContentParent so it is accessible cross-process
-+  // (Fission puts each site in its own content process).
-+  // Do NOT clear gDenServePasteFromInternal here — the editor may call both
-+  // GetData and GetDataSnapshotSync during the same paste operation.
-+  if (gDenServePasteFromInternal) {
-+    nsString denText;
-+    bool denHasData = false;
-+    ContentChild::GetSingleton()->SendGetDenInternalClipboard(&denText,
-+                                                              &denHasData);
-+    if (denHasData) {
-+      nsCOMPtr<nsISupportsString> str =
-+          do_CreateInstance("@mozilla.org/supports-string;1");
-+      if (str) {
-+        str->SetData(denText);
-+        // Set data for every flavor the transferable accepts so the editor
-+        // finds a match regardless of which flavor it prioritises.
-+        nsTArray<nsCString> flavors;
-+        aTransferable->FlavorsTransferableCanImport(flavors);
-+        for (const auto& flavor : flavors) {
-+          aTransferable->SetTransferData(flavor.get(), str);
-+        }
-+        return NS_OK;
-+      }
-+    }
-+    // Parent has no internal data — fall through to OS clipboard IPC.
-+  }
-   MOZ_DIAGNOSTIC_ASSERT(aWindowContext && aWindowContext->IsInProcess(),
-                         "content clipboard reads must be associated with an "
-                         "in-process WindowContext");
-@@ -406,6 +440,51 @@ NS_IMETHODIMP nsClipboardProxy::GetDataSnapshotSync(
-     nsIClipboardDataSnapshot** _retval) {
-   *_retval = nullptr;
- 
-+  // DenBrowser: serve from parent-process internal clipboard if a listed site
-+  // is pasting.  Data lives in ContentParent so it is accessible cross-process
-+  // (Fission puts each site in its own content process).
-+  // Placed before the aFlavorList.IsEmpty() check so we can return early.
-+  // Do NOT clear gDenServePasteFromInternal — both GetDataSnapshotSync and
-+  // GetData may be called during the same paste event (JS clipboardData read
-+  // + editor default paste); both need to see the flag.
-+  // Populate the snapshot transferable with every flavor in aFlavorList so
-+  // ClipboardPopulatedDataSnapshot::GetDataSync's strict "all flavors must be
-+  // present" check always passes.
-+  if (gDenServePasteFromInternal) {
-+    nsString denText;
-+    bool denHasData = false;
-+    ContentChild::GetSingleton()->SendGetDenInternalClipboard(&denText,
-+                                                              &denHasData);
-+    if (denHasData) {
-+      nsresult rv;
-+      nsCOMPtr<nsITransferable> trans =
-+          do_CreateInstance("@mozilla.org/widget/transferable;1", &rv);
-+      if (NS_SUCCEEDED(rv) && trans) {
-+        trans->Init(nullptr);
-+        nsCOMPtr<nsISupportsString> str =
-+            do_CreateInstance("@mozilla.org/supports-string;1");
-+        if (str) {
-+          str->SetData(denText);
-+          // AddDataFlavor must be called before SetTransferData so that
-+          // FlavorsTransferableCanExport (used by
-+          // ClipboardPopulatedDataSnapshot constructor to build mFlavors)
-+          // includes each flavor.  Without AddDataFlavor, mFlavors is empty and
-+          // GetDataSync always returns NS_ERROR_FAILURE regardless of what the
-+          // editor requests.
-+          for (const auto& flavor : aFlavorList) {
-+            trans->AddDataFlavor(flavor.get());
-+            trans->SetTransferData(flavor.get(), str);
-+          }
-+        }
-+        auto snapshot = mozilla::MakeRefPtr<
-+            nsBaseClipboard::ClipboardPopulatedDataSnapshot>(trans);
-+        snapshot.forget(_retval);
-+        return NS_OK;
-+      }
-+    }
-+    // Parent has no internal data — fall through to OS clipboard IPC.
-+  }
-+
-   if (aFlavorList.IsEmpty()) {
-     return NS_ERROR_INVALID_ARG;
-   }
