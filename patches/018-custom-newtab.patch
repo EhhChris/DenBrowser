@@ -234,7 +234,7 @@ index 416391b3ecf2..baeb85bfcd04 100644
          content/browser/logos/fxa-logo.svg            (content/logos/fxa-logo.svg)
          content/browser/logos/ipprotection-states.svg  (content/logos/ipprotection-states.svg)
 diff --git a/browser/components/about/AboutRedirector.cpp b/browser/components/about/AboutRedirector.cpp
-index 48bbf4038d6f..3d84f10c409d 100644
+index d21ebc9cc45e..47ed9d637863 100644
 --- a/browser/components/about/AboutRedirector.cpp
 +++ b/browser/components/about/AboutRedirector.cpp
 @@ -138,6 +138,15 @@ static const RedirEntry kRedirMap[] = {

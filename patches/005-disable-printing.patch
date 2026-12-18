@@ -313,10 +313,10 @@ index 29c5b1510696..e45e09c1c0ee 100644
  
      if (
 diff --git a/docshell/base/CanonicalBrowsingContext.cpp b/docshell/base/CanonicalBrowsingContext.cpp
-index 0b4c480a115e..3f8bbeced0b9 100644
+index b998e331cce1..8445bda86d29 100644
 --- a/docshell/base/CanonicalBrowsingContext.cpp
 +++ b/docshell/base/CanonicalBrowsingContext.cpp
-@@ -969,6 +969,8 @@ already_AddRefed<Promise> CanonicalBrowsingContext::PrintJS(
+@@ -977,6 +977,8 @@ already_AddRefed<Promise> CanonicalBrowsingContext::PrintJS(
  
  RefPtr<PrintPromise> CanonicalBrowsingContext::Print(
      nsIPrintSettings* aPrintSettings) {
@@ -325,7 +325,7 @@ index 0b4c480a115e..3f8bbeced0b9 100644
  #ifndef NS_PRINTING
    return PrintPromise::CreateAndReject(NS_ERROR_NOT_AVAILABLE, __func__);
  #else
-@@ -1035,6 +1037,8 @@ void CanonicalBrowsingContext::ReleaseClonedPrint(
+@@ -1043,6 +1045,8 @@ void CanonicalBrowsingContext::ReleaseClonedPrint(
  RefPtr<PrintPromise> CanonicalBrowsingContext::PrintWithNoContentAnalysis(
      nsIPrintSettings* aPrintSettings, bool aForceStaticDocument,
      const MaybeDiscardedBrowsingContext& aCachedStaticDocument) {
