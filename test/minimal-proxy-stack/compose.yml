@@ -33,6 +33,9 @@ services:
     restart: unless-stopped
 
   upstream:
+    # nginx.conf names ML-KEM-1024 TLS groups, which need an image built on
+    # OpenSSL 3.5 or later (Alpine 3.22 and up). `docker compose pull upstream`
+    # refreshes an older cached copy.
     image: nginx:alpine
     configs:
       - source: nginx_config
@@ -51,7 +54,9 @@ services:
     networks:
       - upstream
     healthcheck:
-      test: ["CMD-SHELL", "wget --quiet --spider --no-check-certificate https://127.0.0.1/health"]
+      # Probes nginx's loopback cleartext listener. The image's BusyBox wget
+      # stops at TLS 1.2 and cannot connect to the TLS 1.3-only listener.
+      test: ["CMD-SHELL", "wget --quiet --spider http://127.0.0.1:8080/health"]
       interval: 5s
       timeout: 3s
       retries: 5

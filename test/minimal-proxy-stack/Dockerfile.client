@@ -1,17 +1,28 @@
-FROM debian:bookworm-slim
+# The roundtrip client has to offer the proxy an ML-KEM-1024 TLS key exchange
+# and mint ML-KEM-1024 attestation tokens. That takes OpenSSL 3.5 or later under
+# both Python's ssl module and curl, which Debian 13 (trixie) provides, and
+# `cryptography` 47 or later, which Debian does not package yet and so comes
+# from PyPI into a virtual environment.
+FROM debian:trixie-slim
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         ca-certificates \
         curl \
         python3 \
-        python3-cryptography \
-        python3-requests \
+        python3-venv \
     && rm -rf /var/lib/apt/lists/* \
+    && python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir "cryptography>=47" requests \
     && groupadd --system --gid 10002 testclient \
     && useradd --system --uid 10002 --gid testclient --no-create-home testclient
 
+ENV PATH=/opt/venv/bin:$PATH
+
+# openssl-cnsa.cnf must sit beside the script: the script points OpenSSL at it
+# to select the TLS groups (see _offer_cnsa_groups in test_roundtrip.py).
 COPY --chmod=0555 attestation/test_roundtrip.py /usr/local/bin/test_roundtrip.py
+COPY --chmod=0444 attestation/openssl-cnsa.cnf /usr/local/bin/openssl-cnsa.cnf
 COPY --chmod=0555 minimal-proxy-stack/run-client.sh /usr/local/bin/run-client.sh
 
 USER testclient

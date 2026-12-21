@@ -1,13 +1,25 @@
 #!/usr/bin/env python3
 """
-DenBrowser attestation roundtrip test (v2 protocol).
+DenBrowser attestation roundtrip test (v3 protocol).
 
-Replicates the DenBrowser browser's ECIES token generation (patch 006) and
-validates the full path: test client → denbrowser-proxy (Pingora) → upstream.
+Replicates the DenBrowser browser's attestation token generation (patch 006:
+ML-KEM-1024, HKDF-SHA-384, AES-256-GCM) and validates the full path:
+test client → denbrowser-proxy (Pingora) → upstream.
 
 Requirements:
-    pip install cryptography requests
-    curl        (for the HTTP/2 cases; they are skipped when it is absent)
+    pip install "cryptography>=47" requests     (47 is the first with ML-KEM)
+    Python whose ssl module is built on OpenSSL 3.5 or later
+    curl built on OpenSSL 3.5 or later  (for the HTTP/2 cases; they are
+                                         skipped when it is absent or older)
+
+TLS:
+    The proxy accepts TLS 1.3 with TLS_AES_256_GCM_SHA384 and an ML-KEM-1024
+    key exchange only (SecP384r1MLKEM1024 or MLKEM1024).  OpenSSL 3.5 is the
+    first release with those groups, and no client offers them by default.
+    Python's ssl module has no call for choosing groups, so this script hands
+    the choice to OpenSSL through the configuration file beside it,
+    openssl-cnsa.cnf (see ``_offer_cnsa_groups``); curl is given ``--curves``.
+    The certificates the scripts generate are RSA-4096, signed over SHA-384.
 
 Usage (from repo root):
     scripts/gen-attest-key.sh
@@ -42,27 +54,68 @@ Machine identity:
     this header, so negative cases expecting 403 would otherwise be misleading.
 """
 
-import base64
-import hashlib
 import os
-import shutil
-import subprocess
 import sys
-import tempfile
-import time
-import warnings
-from urllib.parse import urlparse
 
-import requests
-from urllib3.exceptions import InsecureRequestWarning
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.ec import (
-    ECDH,
-    SECP256R1,
-    generate_private_key,
+# The TLS groups the proxy's listener accepts, in OpenSSL's names.
+TLS_GROUPS = "SecP384r1MLKEM1024:MLKEM1024"
+
+# OpenSSL 3.5 is the first release with those groups.
+MIN_OPENSSL = (3, 5)
+
+
+def _offer_cnsa_groups():
+    """Make every TLS client in this process offer ``TLS_GROUPS`` and nothing else.
+
+    Python's ssl module cannot choose TLS groups, and OpenSSL's own default
+    list has no ML-KEM-1024 group, so the list is set the one way that needs no
+    API: as the system default in an OpenSSL configuration file, the
+    ``openssl-cnsa.cnf`` beside this script, named by OPENSSL_CONF.
+
+    OpenSSL reads that file once, when it is first loaded, and ``hashlib``
+    loads it just as ``ssl`` does.  So this runs before either is imported,
+    which is why it sits above the other imports, and it refuses to continue
+    if one of them got in first.  A caller who set OPENSSL_CONF themselves
+    keeps their file and is assumed to have set the groups there.
+    """
+    if os.environ.get("OPENSSL_CONF"):
+        return
+    loaded = [name for name in ("_hashlib", "_ssl") if name in sys.modules]
+    if loaded:
+        raise RuntimeError(
+            f"OpenSSL was loaded (by {', '.join(loaded)}) before its "
+            "configuration was chosen; import this module first"
+        )
+    here = os.path.dirname(os.path.abspath(__file__))
+    os.environ["OPENSSL_CONF"] = os.path.join(here, "openssl-cnsa.cnf")
+
+
+_offer_cnsa_groups()
+
+import base64  # noqa: E402  (all of these come after _offer_cnsa_groups)
+import hashlib  # noqa: E402
+import re  # noqa: E402
+import shutil  # noqa: E402
+import ssl  # noqa: E402
+import subprocess  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import warnings  # noqa: E402
+from urllib.parse import urlparse  # noqa: E402
+
+import requests  # noqa: E402
+from urllib3.exceptions import InsecureRequestWarning  # noqa: E402
+from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import rsa  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric.mlkem import (  # noqa: E402
+    MLKEM1024PublicKey,
 )
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from cryptography.hazmat.primitives.kdf.x963kdf import X963KDF
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # noqa: E402
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF  # noqa: E402
+
+# HKDF "info" for the token's AES-256-GCM key; the same bytes as patch 006 and
+# proxy/src/attest.rs.
+KDF_INFO = b"denbrowser-attest:v3 aes-256-gcm key"
 
 PROXY_URL = os.environ.get("DENBROWSER_PROXY_URL", "https://localhost:8081")
 PUBLIC_KEY_PATH = os.environ.get("PUBLIC_KEY_PATH", "build/proxy-public.pem")
@@ -130,32 +183,40 @@ MACHINE_CERT = (
 
 def _load_public_key(path):
     with open(path, "rb") as f:
-        return serialization.load_pem_public_key(f.read())
+        key = serialization.load_pem_public_key(f.read())
+    if not isinstance(key, MLKEM1024PublicKey):
+        raise SystemExit(
+            f"ERROR: {path} is not an ML-KEM-1024 public key "
+            f"({type(key).__name__}).\n"
+            "Attestation keys are ML-KEM-1024: run scripts/gen-attest-key.sh "
+            "--force and restart the proxy with the new private key."
+        )
+    return key
 
 
 def _make_attest(pub_key, *, nonce_b64, ts, host, method, path, body, unbound=False):
-    """Mirror DenBrowserAttest.cpp::AddAttestHeaders — produce v2 headers.
+    """Mirror DenBrowserAttest.cpp::AddAttestHeaders — produce v3 headers.
+
+    The token is ``kem_ct(1568) || iv(12) || AES-256-GCM(plaintext)``: an
+    ML-KEM-1024 encapsulation to the proxy's public key, and the request
+    description encrypted under HKDF-SHA-384 of the shared secret.
 
     When ``unbound`` is set the body-hash field is replaced with the ``unbound``
     sentinel, matching what the browser emits for uploads too large to hash up
     front.  The proxy then streams the body straight through without buffering
     or hashing (origin/replay/method/host/path binding still apply)."""
-    body_field = "unbound" if unbound else hashlib.sha256(body).hexdigest()
+    body_field = "unbound" if unbound else hashlib.sha384(body).hexdigest()
     plaintext = (
-        f"denbrowser-attest:v2\n"
+        f"denbrowser-attest:v3\n"
         f"{nonce_b64}\n{ts}\n{host}\n{method}\n{path}\n{body_field}"
     ).encode()
 
-    ephem_priv = generate_private_key(SECP256R1())
-    Z = ephem_priv.exchange(ECDH(), pub_key)
-    aes_key = X963KDF(algorithm=hashes.SHA256(), length=16, sharedinfo=None).derive(Z)
+    shared, kem_ct = pub_key.encapsulate()
+    aes_key = HKDF(algorithm=hashes.SHA384(), length=32, salt=None,
+                   info=KDF_INFO).derive(shared)
     iv = os.urandom(12)
     ct_tag = AESGCM(aes_key).encrypt(iv, plaintext, None)
-    ephem_pub_bytes = ephem_priv.public_key().public_bytes(
-        serialization.Encoding.X962,
-        serialization.PublicFormat.UncompressedPoint,
-    )
-    token = base64.b64encode(ephem_pub_bytes + iv + ct_tag).decode()
+    token = base64.b64encode(kem_ct + iv + ct_tag).decode()
     return {
         "X-DenBrowser-Ts":    ts,
         "X-DenBrowser-Nonce": nonce_b64,
@@ -194,12 +255,13 @@ def _mint_machine_cert(cn):
         x509.CertificateBuilder()
         .subject_name(subject)
         .issuer_name(ca_cert.subject)
-        .public_key(generate_private_key(SECP256R1()).public_key())
+        .public_key(
+            rsa.generate_private_key(public_exponent=65537, key_size=4096).public_key())
         .serial_number(x509.random_serial_number())
         .not_valid_before(now - datetime.timedelta(hours=1))
         .not_valid_after(now + datetime.timedelta(days=1))
         .add_extension(x509.SubjectAlternativeName([x509.DNSName(cn)]), critical=False)
-        .sign(ca_key, hashes.SHA256())
+        .sign(ca_key, hashes.SHA384())
     )
     return base64.b64encode(cert.public_bytes(serialization.Encoding.DER)).decode()
 
@@ -393,6 +455,17 @@ def _run(pub_key):
     return failed == 0
 
 
+def _curl_openssl(curl):
+    """The (major, minor) of the OpenSSL that ``curl`` is built on, or None."""
+    try:
+        banner = subprocess.run([curl, "--version"], capture_output=True,
+                                text=True, timeout=10).stdout
+    except Exception:
+        return None
+    found = re.search(r"\bOpenSSL/(\d+)\.(\d+)", banner)
+    return (int(found.group(1)), int(found.group(2))) if found else None
+
+
 def _run_h2(pub_key):
     """The HTTP/2 path, driven by curl.
 
@@ -408,11 +481,19 @@ def _run_h2(pub_key):
     if curl is None:
         print("  SKIP  HTTP/2 cases (curl not found)")
         return True
+    built_on = _curl_openssl(curl)
+    if built_on is None or built_on < MIN_OPENSSL:
+        found = ".".join(map(str, built_on)) if built_on else "another TLS library"
+        print("  SKIP  HTTP/2 cases (curl is built on "
+              f"{'OpenSSL ' if built_on else ''}{found}; the proxy's TLS groups "
+              "need OpenSSL 3.5 or later)")
+        return True
     host = urlparse(PROXY_URL).hostname
     passed = failed = 0
 
     def base(http):
-        cmd = [curl, http, "--silent", "--output", os.devnull, "--max-time", "30"]
+        cmd = [curl, http, "--silent", "--output", os.devnull, "--max-time", "30",
+               "--tlsv1.3", "--curves", TLS_GROUPS]
         cmd += ["--cacert", VERIFY] if isinstance(VERIFY, str) else ["--insecure"]
         if CLIENT_CERT:
             cmd += ["--cert", CLIENT_CERT[0], "--key", CLIENT_CERT[1]]
@@ -541,6 +622,13 @@ def _run_h2(pub_key):
 
 
 if __name__ == "__main__":
+    if ssl.OPENSSL_VERSION_INFO[:2] < MIN_OPENSSL:
+        print(f"ERROR: this Python's ssl module is built on {ssl.OPENSSL_VERSION}.")
+        print("The proxy accepts only an ML-KEM-1024 TLS key exchange, which needs")
+        print("OpenSSL 3.5 or later.  Run this with such a Python, for example the")
+        print("client image of test/minimal-proxy-stack.")
+        sys.exit(1)
+
     if not os.path.exists(PUBLIC_KEY_PATH):
         print(f"ERROR: public key not found at {PUBLIC_KEY_PATH}")
         print("Run scripts/gen-attest-key.sh first.")
@@ -556,6 +644,7 @@ if __name__ == "__main__":
     pub_key = _load_public_key(PUBLIC_KEY_PATH)
     print(f"Public key  : {PUBLIC_KEY_PATH}")
     print(f"Proxy URL   : {PROXY_URL}")
+    print(f"TLS         : {ssl.OPENSSL_VERSION}, groups {TLS_GROUPS}")
     print(f"TLS verify  : {VERIFY!r}")
     print(f"Client cert : {CLIENT_CERT[0] if CLIENT_CERT else '(none)'}")
     print(f"Machine cert: {MACHINE_CERT_PATH if MACHINE_CERT else '(none)'}")

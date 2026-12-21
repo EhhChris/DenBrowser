@@ -32,9 +32,9 @@ Every request falls into one of three kinds, mirroring the checks in
 | **attack** | `pivot`     | path bound in plaintext (`PlaintextMismatch`) | `403`  |
 | **attack** | `method`    | method bound in plaintext (`PlaintextMismatch`)| `403` |
 | **attack** | `tamper`    | body hash, phase 2 (`BodyHashMismatch`)       | `403`  |
-| **attack** | `wrongkey`  | ECDH / AES-GCM auth (`DecryptFailed`)         | `403`  |
+| **attack** | `wrongkey`  | ML-KEM / AES-GCM auth (`DecryptFailed`)       | `403`  |
 | **attack** | `badnonce`  | nonce length check (`InvalidNonce`)           | `403`  |
-| **attack** | `garbage`   | token decode / EC point (`InvalidToken`)      | `403`  |
+| **attack** | `garbage`   | token decode / length (`InvalidToken`)        | `403`  |
 | **reject** | `noheaders` | missing attestation headers (non-DenBrowser)  | `403`  |
 
 Each attack is *structurally valid DenBrowser traffic* that trips exactly one
@@ -42,13 +42,20 @@ gate, so a single-category run confirms that gate rejects under load. `reject`
 is ordinary internet traffic with no attestation headers at all.
 
 The token construction mirrors `DenBrowserAttest.cpp::AddAttestHeaders` and the
-reference client in `test/attestation/test_roundtrip.py` (ECDH P-256 → ANSI
-X9.63 KDF → AES-128-GCM).
+reference client in `test/attestation/test_roundtrip.py` (ML-KEM-1024
+encapsulation → HKDF-SHA-384 → AES-256-GCM).
 
 ## Prerequisites
 
+The proxy's listener accepts TLS 1.3 with an ML-KEM-1024 key exchange only, so
+the Python running this tool must have an `ssl` module built on OpenSSL 3.5 or
+later (`python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"`). The tool selects
+the TLS groups itself, through `test/attestation/openssl-cnsa.cnf`; run it from
+a full checkout so that file is found. `cryptography` 47 is the first release
+with ML-KEM.
+
 ```bash
-pip install cryptography requests
+pip install "cryptography>=47" requests
 
 # One-time key + cert material (writes to build/, gitignored):
 scripts/gen-attest-key.sh

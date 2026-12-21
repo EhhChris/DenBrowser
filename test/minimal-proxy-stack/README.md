@@ -16,6 +16,20 @@ from the repository root:
 ./scripts/gen-machine-cert.sh --cn machine-client
 ```
 
+Material generated before the move to ML-KEM-1024 keys and RSA-4096
+certificates has to be replaced: rerun each script with `--force`. The proxy
+refuses to start with an older (EC P-256) attestation key, and its listener no
+longer accepts the P-256 user certificate the older script issued.
+
+Every TLS hop in the stack runs the profile the proxy enforces: TLS 1.3,
+`TLS_AES_256_GCM_SHA384`, and an ML-KEM-1024 key exchange. That needs OpenSSL
+3.5 or later at each end, which is why the client image is built on Debian 13
+and installs `cryptography` from PyPI, and why `nginx.conf` restricts the
+upstream to the same profile (the proxy's default `upstream_tls_profile` is
+`cnsa2`). If nginx exits naming its `ssl_ecdh_curve` line, the cached
+`nginx:alpine` image predates OpenSSL 3.5; refresh it with
+`docker compose -f test/minimal-proxy-stack/compose.yml pull upstream`.
+
 Then build and start both services:
 
 ```bash

@@ -1,0 +1,20 @@
+# OpenSSL configuration for the DenBrowser test clients.
+#
+# The attestation proxy accepts one kind of TLS key exchange: ML-KEM-1024, as
+# the SecP384r1MLKEM1024 hybrid or as MLKEM1024 alone.  No client offers those
+# groups by default, and Python's ssl module has no call for choosing groups, so
+# test_roundtrip.py points OPENSSL_CONF at this file before it loads OpenSSL.
+# Every TLS client in that process then offers these groups and no others.
+#
+# Needs OpenSSL 3.5 or later, the first release with these groups.
+
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_configuration
+
+[ssl_configuration]
+system_default = tls_defaults
+
+[tls_defaults]
+Groups = SecP384r1MLKEM1024:MLKEM1024

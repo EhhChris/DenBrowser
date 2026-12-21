@@ -2,6 +2,8 @@
 [proxy]
 listen = "0.0.0.0:8081"
 upstream = "upstream:443"
+# upstream_tls_profile is left at its default, "cnsa2": nginx.conf gives the
+# upstream TLS 1.3, AES-256-GCM and an ML-KEM-1024 key exchange to match.
 tls_cert = "/run/secrets/proxy_tls_cert"
 tls_key = "/run/secrets/proxy_tls_key"
 
