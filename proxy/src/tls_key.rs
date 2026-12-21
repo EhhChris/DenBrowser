@@ -48,7 +48,7 @@ pub fn load(cfg: &ProxyConfig) -> anyhow::Result<PKey<Private>> {
         encrypted = true;
         let pass = passphrase.as_ref().map(|p| p.as_slice()).unwrap_or(&[]);
         // OpenSSL offers about 1 KiB.  A longer passphrase could only be
-        // truncated into a wrong one, so refuse it instead of supplying "".
+        // truncated into a wrong one, so refuse it.
         let Some(dest) = buf.get_mut(..pass.len()) else {
             too_long = true;
             return Ok(0);
@@ -65,8 +65,8 @@ pub fn load(cfg: &ProxyConfig) -> anyhow::Result<PKey<Private>> {
             );
             Ok(key)
         }
-        // OpenSSL treats returning 0 from the callback as an empty passphrase "",
-        // so check `encrypted` even when parsing returned Ok.
+        // OpenSSL takes a 0 from the callback as an empty passphrase, and that
+        // opens a key encrypted with one, so check even when parsing succeeded.
         (_, true) if passphrase.is_none() => anyhow::bail!(
             "[proxy].tls_key {} is encrypted but no passphrase is configured — set \
              [proxy].tls_key_passphrase_file (or [proxy].tls_key_passphrase)",

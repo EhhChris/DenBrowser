@@ -1,5 +1,5 @@
-# Debian 13 provides OpenSSL 3.5+ for Python ssl and curl; cryptography>=48
-# (for ML-KEM-1024) comes from PyPI.
+# Debian 13 is the first with OpenSSL 3.5, which Python and curl need here. Its
+# cryptography package is too old for ML-KEM, so that comes from PyPI.
 FROM debian:trixie-slim
 
 RUN apt-get update \

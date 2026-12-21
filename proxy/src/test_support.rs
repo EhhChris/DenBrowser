@@ -1,4 +1,4 @@
-//! Cached RSA-4096 keys shared by unit tests (signed over SHA-384).
+//! RSA-4096 keys shared by the unit tests, because generating one is slow.
 
 use std::cell::Cell;
 use std::sync::OnceLock;

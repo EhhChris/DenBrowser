@@ -48,7 +48,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 
 diff --git a/netwerk/base/DenBrowserAttest.cpp b/netwerk/base/DenBrowserAttest.cpp
-index abfb06ad690d..1698fcfa4ab8 100644
+index fc65a53c864f..dbe93e3ace41 100644
 --- a/netwerk/base/DenBrowserAttest.cpp
 +++ b/netwerk/base/DenBrowserAttest.cpp
 @@ -5,11 +5,14 @@
@@ -90,7 +90,7 @@ index abfb06ad690d..1698fcfa4ab8 100644
  
  namespace denbrowser {
  
-@@ -263,6 +273,218 @@ static SECKEYPublicKey* GetProxyPublicKey(int32_t aIndex) {
+@@ -264,6 +274,218 @@ static SECKEYPublicKey* GetProxyPublicKey(int32_t aIndex) {
    return sProxyPubKeys[aIndex];
  }
  
@@ -309,7 +309,7 @@ index abfb06ad690d..1698fcfa4ab8 100644
  // ── Body hashing ──────────────────────────────────────────────────────────────
  // Returns lowercase hex SHA-384 of the request body.  Clones the upload stream
  // so the original is left untouched and the actual upload sends the same bytes
-@@ -368,6 +590,8 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
+@@ -369,6 +591,8 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
        mozilla::net::nsHttp::ResolveAtom("X-DenBrowser-Nonce"_ns));
    (void)aHead.ClearHeader(
        mozilla::net::nsHttp::ResolveAtom("X-DenBrowser-Token"_ns));
@@ -318,7 +318,7 @@ index abfb06ad690d..1698fcfa4ab8 100644
  
    if (!kDenProxies[0].mName) {
      static bool sWarnedUnconfigured = false;
-@@ -598,6 +822,14 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
+@@ -600,6 +824,14 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
    (void)aHead.SetHeader("X-DenBrowser-Nonce"_ns, nonceB64, false);
    (void)aHead.SetHeader("X-DenBrowser-Token"_ns, tokenB64, false);
  
@@ -334,7 +334,7 @@ index abfb06ad690d..1698fcfa4ab8 100644
  }
  
 diff --git a/netwerk/base/DenBrowserAttest.h b/netwerk/base/DenBrowserAttest.h
-index b132cf14ffe2..6a4ba6aa5e34 100644
+index 47706c95dc47..7f20c1736fd5 100644
 --- a/netwerk/base/DenBrowserAttest.h
 +++ b/netwerk/base/DenBrowserAttest.h
 @@ -18,9 +18,10 @@ class nsHttpRequestHead;

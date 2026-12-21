@@ -22,23 +22,25 @@
 //!
 //! # The TLS profile
 //!
-//! `[proxy].upstream_tls_profile` is enforced in two places because Pingora
-//! 0.9.1 only lets callers override ClientHello groups per peer:
+//! `[proxy].upstream_tls_profile` says what the connection must negotiate.
+//! Pingora 0.9.1 lets a caller choose the key-exchange groups for a peer but not
+//! the TLS version or cipher suites, so the profile is applied in two steps:
 //!
-//! - **Groups (`apply`)**: replaces the offered groups with the profile's.
-//! - **Version and cipher (`check`)**: called in `connected_to_upstream`
-//!   before any request bytes are written (new or pooled). Under `cnsa2` and
-//!   `cnsa1`, `main` uses HTTP/1.1 upstream so rejected connections drop
-//!   immediately instead of returning to Pingora 0.9.1's HTTP/2 idle pool.
-//!   Because Pingora 0.9.1 does not expose pre-handshake `min_proto_version` or
-//!   `cipher_list` per peer, an upstream trusted by `upstream_ca` (or any
-//!   server under `--insecure-upstream`) that selects TLS 1.2 static RSA can
-//!   still elicit a cleartext TLS 1.2 client certificate and `CertificateVerify`
-//!   when `upstream_present_tls_cert = true` before rejection.
+//! - `apply` replaces the groups the proxy offers.
+//! - `check` looks at the version and cipher suite that were negotiated.  It
+//!   runs from `connected_to_upstream`, before any of the request is written, on
+//!   new and reused connections alike.
 //!
-//! Pingora's fixed upstream signature-algorithm list puts SHA-256 first and
-//! omits ML-DSA, `rsa_pss_pss_*`, and Ed25519/Ed448, so RSA upstreams typically
-//! sign over SHA-256 unless restricted on the upstream side.
+//! The check comes after the handshake.  With `upstream_present_tls_cert` on, an
+//! upstream that picks a TLS 1.2 suite outside the profile has already seen the
+//! proxy's client certificate by then, and TLS 1.2 sends it unencrypted.
+//!
+//! `main` uses HTTP/1.1 under `cnsa2` and `cnsa1`, because Pingora 0.9.1 puts a
+//! rejected HTTP/2 connection back in its pool.
+//!
+//! No profile covers the algorithm the upstream signs with.  Pingora's list is
+//! fixed and starts with SHA-256, so an RSA upstream usually signs with that
+//! unless its own configuration rules it out.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -58,7 +60,7 @@ use tracing::warn;
 use crate::config::{ProxyConfig, UpstreamTlsProfile};
 use crate::listener_tls;
 
-/// `cnsa1` groups: ML-KEM-1024 first, then P-384 fallback.
+/// The `cnsa1` groups: ML-KEM-1024 if the upstream has it, otherwise P-384.
 const CNSA1_GROUPS: &str = "SecP384r1MLKEM1024:MLKEM1024:secp384r1";
 
 /// CNSA 1.0 TLS 1.2 cipher suites (RFC 9151).
@@ -79,8 +81,8 @@ fn groups(profile: UpstreamTlsProfile) -> Option<&'static str> {
     }
 }
 
-/// Whether `profile` allows `(version, cipher)`. Static RSA is rejected, so
-/// every accepted connection negotiated a group offered by `apply`.
+/// Whether `profile` allows this version and cipher suite.  The `cnsa2` and
+/// `cnsa1` suites all use a key-exchange group, and `apply` limits which.
 fn permits(profile: UpstreamTlsProfile, version: &str, cipher: &str) -> bool {
     let tls13 = version == TLS13 && cipher == listener_tls::CIPHERSUITE;
     match profile {
@@ -190,9 +192,8 @@ impl UpstreamTls {
     /// reuse on the client certificate, so a pooled connection is never shared
     /// between peers that present different ones.
     ///
-    /// The profile's groups replace the ones pingora would offer.
-    /// `--insecure-upstream` does not touch the profile: it stops verifying
-    /// who the upstream is, not how the connection is protected.
+    /// The profile's groups replace the ones pingora would offer.  They apply
+    /// under `--insecure-upstream` too, which only turns off certificate checks.
     pub fn apply(&self, peer: &mut HttpPeer) {
         peer.options.ca = self.ca_certs.clone();
         peer.options.verify_cert = !self.insecure;
@@ -201,8 +202,8 @@ impl UpstreamTls {
         peer.options.curves = groups(self.profile).map(Cow::Borrowed);
     }
 
-    /// Check negotiated TLS parameters from `connected_to_upstream`. `None`
-    /// (non-TLS) is rejected except under `legacy`.
+    /// Check what a connection negotiated against the profile.  `None` means it
+    /// has no TLS, which only `legacy` allows.
     pub fn check(&self, tls: Option<&SslDigest>) -> Result<(), String> {
         let profile = self.profile;
         let negotiated = match tls {
@@ -975,7 +976,7 @@ mod tests {
             (Legacy, None),
         ] {
             let mut peer = HttpPeer::new("127.0.0.1:443", true, HOSTNAME.into());
-            // Whatever the peer held before is replaced, not kept.
+            // `apply` replaces groups already set on the peer.
             peer.options.curves = Some(Cow::Borrowed("X25519"));
             with_profile(&ca.0, profile).apply(&mut peer);
             assert_eq!(peer.options.curves.as_deref(), offered, "{profile:?}");
@@ -1111,7 +1112,7 @@ mod tests {
                 ],
             ),
             (
-                // Static RSA ignores offered groups; only post-handshake check rejects it.
+                // Static RSA uses no group, so only the check after the handshake catches it.
                 "TLS 1.2 with RSA key transport",
                 |a| {
                     a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();

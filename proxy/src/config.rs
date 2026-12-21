@@ -110,23 +110,23 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub tls_key_passphrase_file: String,
 
-    /// Colon-separated OpenSSL TLS signature algorithms for listener handshakes
-    /// and mTLS clients. Empty selects the SHA-384 CNSA default (ML-DSA-87,
-    /// ECDSA P-384, RSA/RSA-PSS over SHA-384); override for keys outside that
-    /// set (e.g. P-256 or Ed25519).
+    /// Signature algorithms for the listener's handshakes and its mTLS clients,
+    /// as an OpenSSL list.  Empty means `listener_tls::SIGNATURE_ALGORITHMS`,
+    /// which has none for P-256 or P-521 keys.
     #[serde(default)]
     pub tls_signature_algorithms: String,
 }
 
-/// `[proxy].upstream_tls_profile` — minimum TLS parameters required on the
-/// upstream connection (enforced before request bytes are sent; see `upstream_tls`).
+/// `[proxy].upstream_tls_profile`: what the upstream connection has to negotiate
+/// before a request is sent over it.  `upstream_tls` applies it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpstreamTlsProfile {
     /// CNSA 2.0: TLS 1.3, `TLS_AES_256_GCM_SHA384`, ML-KEM-1024.
     #[default]
     Cnsa2,
-    /// `cnsa2` plus CNSA 1.0 (P-384 under TLS 1.3 or `ECDHE-*-AES256-GCM-SHA384` under TLS 1.2).
+    /// Also allows CNSA 1.0: ECDH on P-384, and TLS 1.2 with
+    /// `ECDHE-*-AES256-GCM-SHA384`.
     Cnsa1,
     /// Pingora's default TLS parameters, unchecked.
     Legacy,
@@ -301,8 +301,8 @@ impl std::fmt::Debug for Secret {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationConfig {
-    /// Path to the unencrypted PKCS#8 PEM ML-KEM-1024 attestation private key
-    /// (`scripts/gen-attest-key.sh --name <proxy>`). Required.
+    /// Path to this proxy's ML-KEM-1024 private key, unencrypted PKCS#8 PEM
+    /// (`scripts/gen-attest-key.sh --name <proxy>`).  Required.
     #[serde(default)]
     pub private_key: String,
 
@@ -774,7 +774,7 @@ mod tests {
         let c: Config = toml::from_str("[proxy]\n").unwrap();
         assert_eq!(c.proxy.upstream_tls_profile().unwrap(), UpstreamTlsProfile::Cnsa2);
 
-        // Unknown or empty names must fail loudly.
+        // An unknown or empty name is an error that lists the valid ones.
         for written in ["CNSA2", "cnsa", "tls1.2", "none", ""] {
             let c: Config = toml::from_str(&format!(
                 "[proxy]\nupstream_tls_profile = \"{written}\"\n"

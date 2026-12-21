@@ -69,7 +69,7 @@ const NONCE_HEADER: &str = "x-denbrowser-nonce";
 const TOKEN_HEADER: &str = "x-denbrowser-token";
 const ATTESTATION_HEADERS: [&str; 3] = [TS_HEADER, NONCE_HEADER, TOKEN_HEADER];
 
-/// Audit error type emitted as `upstream error: UpstreamTlsProfile`.
+/// Appears in the audit log as `upstream error: UpstreamTlsProfile`.
 const UPSTREAM_TLS_PROFILE_ERROR: pingora_core::ErrorType =
     pingora_core::ErrorType::Custom("UpstreamTlsProfile");
 
@@ -155,8 +155,8 @@ impl ProxyHttp for DenBrowserProxy {
         RequestAudit::new(self.machine.is_some())
     }
 
-    /// The single upstream, over TLS with HTTP/1.1 under `cnsa2`/`cnsa1`
-    /// (HTTP/2 preferred under `legacy`).
+    /// The single upstream, over TLS.  Under `cnsa2` and `cnsa1` it speaks
+    /// HTTP/1.1; under `legacy`, HTTP/2 if the upstream has it.
     ///
     /// Beyond the protocol preference and what `UpstreamTls::apply` installs
     /// (the upstream trust settings, the key-establishment groups of the TLS
@@ -211,8 +211,9 @@ impl ProxyHttp for DenBrowserProxy {
                 .into_up()
             })?;
         let mut peer = HttpPeer::new(addr, true, self.upstream_host.clone());
-        // Pingora 0.9.1 unconditionally returns rejected H2 sessions to idle_pool
-        // on connected_to_upstream errors; H1 drops them immediately via RAII.
+        // Every profile but `legacy` can reject a connection after its handshake.
+        // Pingora 0.9.1 puts a rejected HTTP/2 connection back in its pool but
+        // closes a rejected HTTP/1.1 one.
         if self.upstream_tls.profile() == config::UpstreamTlsProfile::Legacy {
             peer.options.set_http_version(2, 1);
         } else {
@@ -516,8 +517,9 @@ impl ProxyHttp for DenBrowserProxy {
         Ok(false)
     }
 
-    /// Enforce `[proxy].upstream_tls_profile` before any request bytes are
-    /// sent (new or pooled connections); errors drop the connection and return 502.
+    /// Check `[proxy].upstream_tls_profile` on every connection, new or reused,
+    /// before any of the request is sent.  An error closes the connection and
+    /// the client gets a 502.
     async fn connected_to_upstream(
         &self,
         _session: &mut Session,
@@ -530,7 +532,7 @@ impl ProxyHttp for DenBrowserProxy {
     ) -> Result<()> {
         let tls = digest.and_then(|d| d.ssl_digest.as_deref());
         self.upstream_tls.check(tls).map_err(|why| {
-            // Log the negotiated parameters since the audit record only keeps the error type.
+            // The audit record keeps only the error type, so log the details here.
             warn!("{why} — the request was not sent");
             pingora_core::Error::explain(UPSTREAM_TLS_PROFILE_ERROR, why).into_up()
         })
@@ -705,6 +707,8 @@ fn main() {
     // here (see `tls_key`).  It is loaded this early because it is also the key
     // of the client certificate `upstream_present_tls_cert` presents upstream.
     let listener_key = tls_key::load(&config.proxy).unwrap_or_else(|e| fatal(e));
+    listener_tls::check_key(&listener_key, &config.proxy.tls_signature_algorithms)
+        .unwrap_or_else(|e| fatal(e));
     config.proxy.tls_key_passphrase = config::Secret::default();
 
     let upstream_tls =
@@ -722,7 +726,7 @@ fn main() {
             config.proxy.tls_cert
         );
     }
-    // Warn on every start for non-default profiles.
+    // Anything weaker than the default gets a warning at every start.
     match upstream_tls.profile() {
         config::UpstreamTlsProfile::Cnsa2 => {
             info!("upstream TLS profile cnsa2 — TLS 1.3, AES-256-GCM, ML-KEM-1024")
@@ -874,7 +878,7 @@ fn main() {
     // The key was read and, when encrypted, decrypted above (see `tls_key`); it
     // is installed as a key rather than a path because OpenSSL's path-based
     // loader has no way to be given a passphrase.
-    // `listener_tls::apply` below replaces the preset's versions, ciphers, and groups.
+    // `listener_tls::apply` below replaces the preset's versions, ciphers and groups.
     let mut tls = match &mtls {
         Some(m) => TlsSettings::with_callbacks(m.tls_callbacks())
             .unwrap_or_else(|e| fatal(format!("TLS callback setup failed: {e}"))),
@@ -919,10 +923,8 @@ fn main() {
         }
         tls.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
     }
-    // Apply CNSA 2.0 listener TLS last so nothing above overrides it.
+    // Last, so nothing above can override it.
     listener_tls::apply(&mut tls, &config.proxy.tls_signature_algorithms)
-        .unwrap_or_else(|e| fatal(e));
-    listener_tls::check_key(&listener_key, &config.proxy.tls_signature_algorithms)
         .unwrap_or_else(|e| fatal(e));
     if !config.proxy.tls_signature_algorithms.trim().is_empty() {
         warn!(
@@ -930,11 +932,10 @@ fn main() {
             config.proxy.tls_signature_algorithms.trim()
         );
     }
-    // Required for OpenSSL session resumption when verifying client certs (set
-    // unconditionally). Sessions are stateful in-memory (no tickets or 0-RTT;
-    // OpenSSL defaults: 7200 s / 20 480 entries) and cleared on restart. A
-    // resumed handshake reuses the client cert verified during the full
-    // handshake without re-checking expiry inside that window.
+    // A listener that checks client certificates cannot resume sessions unless
+    // this is set.  Sessions are kept in memory for two hours, 20,480 at most,
+    // and a restart drops them.  A resumed session keeps the client certificate
+    // from its full handshake, and nothing checks again whether it has expired.
     tls.set_session_id_context(b"denbrowser-proxy")
         .unwrap_or_else(|e| fatal(format!("TLS session-ID context setup failed: {e}")));
     tls.enable_h2();

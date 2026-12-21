@@ -7,7 +7,7 @@ fn main() {
     );
     let version = u64::from_str_radix(raw.trim_start_matches("0x"), 16)
         .unwrap_or_else(|e| panic!("invalid DEP_OPENSSL_VERSION_NUMBER {raw:?}: {e}"));
-    if version < 0x3_05_00_00_0 {
+    if version < 0x3050_0000 {
         panic!(
             "denbrowser-proxy requires OpenSSL 3.5.0 or later for ML-KEM-1024 and CNSA 2.0 TLS \
              groups, but found DEP_OPENSSL_VERSION_NUMBER=0x{version:x}. \

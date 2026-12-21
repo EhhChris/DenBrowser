@@ -12,15 +12,15 @@ upstream = "localhost:8443"
 # an upstream that requires one. tls_key signs the handshake and is never
 # sent. See proxy.example.toml.
 # upstream_present_tls_cert = true
-# Optional: what the upstream's TLS must negotiate before a request is sent.
-# "cnsa2" (default: TLS 1.3, AES-256-GCM, ML-KEM-1024), "cnsa1" (also ECDH on
-# P-384, and TLS 1.2 with it) or "legacy" (unchecked). See proxy.example.toml.
+# Optional: what the upstream's TLS has to negotiate. "cnsa2" is the default;
+# "cnsa1" also allows P-384 without ML-KEM, and "legacy" checks nothing. See
+# proxy.example.toml.
 # upstream_tls_profile = "cnsa2"
 # The listener accepts TLS 1.3 with AES-256-GCM and ML-KEM-1024 only.
 tls_cert = "../build/proxy-tls.crt"
 tls_key = "../build/proxy-tls.key"
-# Optional: handshake signature algorithms, when a certificate's key needs one
-# outside the default CNSA set (such as P-256). See proxy.example.toml.
+# Optional: handshake signature algorithms, for certificates with P-256 or P-521
+# keys. See proxy.example.toml.
 # tls_signature_algorithms = ""
 
 # ---------------------------------------------------------------------------

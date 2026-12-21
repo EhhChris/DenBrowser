@@ -44,9 +44,9 @@
 # Step 2.5 generates the compiled-in proxy table from that.  One writer for the
 # table means what is compiled in always matches what is committed.
 #
-# The pin is SHA-384(SPKI). RSA, ECDSA P-384, and ML-DSA-87 keys work with the
-# proxy's default signature algorithms; other keys need
-# [proxy].tls_signature_algorithms configured.
+# The pin is the SHA-384 of the certificate's SubjectPublicKeyInfo. RSA and ECDSA
+# P-384 keys work as they are; ECDSA P-256 and P-521 keys need
+# [proxy].tls_signature_algorithms set. The proxy won't start with any other kind.
 #
 # SECURITY NOTES:
 #   - build/ is gitignored; never commit *-tls.key.
@@ -204,7 +204,7 @@ else
     # producing a cert with no subject at all.  MSYS_NO_PATHCONV (set at the top)
     # is what makes the plain "/CN=..." form safe under Git Bash.
     SAN_LIST="$(san_entry "$PROXY_HOST")"
-    # Guard empty array expansion for bash < 4.4 (macOS 3.2) under set -u.
+    # Under set -u, bash before 4.4 (macOS has 3.2) fails on an empty array.
     for san in ${EXTRA_SANS[@]+"${EXTRA_SANS[@]}"}; do
         SAN_LIST+=",$(san_entry "$san")"
     done

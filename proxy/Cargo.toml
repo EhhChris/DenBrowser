@@ -22,13 +22,15 @@ toml    = "0.8"
 globset = "0.4"
 ipnet   = "2"
 
-# Direct dep for `stack` (not re-exported by `pingora-openssl`) and attestation
-# crypto. Requires >= 0.10.79 for `KeyType`, `PKeyRef::is_a`, and
-# `private_key_from_seed`. `build.rs` verifies the linked OpenSSL is >= 3.5.
+# Used for the attestation crypto, and for `stack`, which `pingora-openssl` does
+# not re-export. Needs 0.10.79 or later for `KeyType`, `PKeyRef::is_a` and
+# `private_key_from_seed`. `vendored` builds OpenSSL from source and links it
+# statically, so its security fixes arrive only by updating `openssl-src` in
+# Cargo.lock. `build.rs` checks that it is 3.5 or later.
 openssl = { version = "0.10.79", features = ["vendored"] }
 
-# `kem.rs` calls `EVP_PKEY_{encapsulate,decapsulate}` via `openssl-sys` and
-# uses `foreign-types` to access the raw `EVP_PKEY_CTX`.
+# `kem.rs` calls OpenSSL's KEM functions through `openssl-sys`, and needs
+# `foreign-types` to get at the raw `EVP_PKEY_CTX`.
 openssl-sys   = "0.9.115"
 foreign-types = "0.3"
 zeroize       = "1"

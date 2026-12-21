@@ -27,9 +27,9 @@
 #   build/<name>-public.pem   — matching public key   (not secret)
 #   build/<name>-public.der   — public key in DER form (baked into the build)
 #
-# Requires OpenSSL 3.5+ (override with OPENSSL=/path/to/openssl), or falls
-# back to Python cryptography>=48 linked against OpenSSL 3.5+ (override with
-# PYTHON=/path/to/python). Both emit equivalent PKCS#8 ML-KEM-1024 keys.
+# Needs OpenSSL 3.5 or later.  Without it, the script uses Python's cryptography
+# package, version 48 or later, itself built on OpenSSL 3.5 or later.  Set
+# OPENSSL or PYTHON to choose the binary.
 #
 # This script does NOT modify the Firefox source tree.  The public key reaches
 # the binary through config/site-config.json: add (or update) a "proxies" entry
@@ -124,8 +124,8 @@ fi
 
 # ── 2. Generate the keypair and its public half (PEM + DER) ──────────────────
 echo "[gen-attest-key] Generating ML-KEM-1024 keypair for \"$NAME\" with $TOOL..."
-# Stage in a 0700 temp dir inside build/ so existing keys survive a failure
-# under --force and the new private key is created 0600 from the start.
+# Work in a private temp directory, so a failed --force run leaves the old keys
+# in place.
 TMP_DIR="$(umask 077 && mktemp -d "$BUILD_DIR/.gen-attest-key.XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 TMP_PRIV="$NAME-private.pem"

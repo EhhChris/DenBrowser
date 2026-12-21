@@ -33,7 +33,7 @@ services:
     restart: unless-stopped
 
   upstream:
-    # Needs OpenSSL 3.5+ (Alpine 3.22+) for ML-KEM-1024 groups in nginx.conf.
+    # nginx.conf needs OpenSSL 3.5 or later, which Alpine has from 3.22.
     image: nginx:alpine
     configs:
       - source: nginx_config
@@ -52,7 +52,7 @@ services:
     networks:
       - upstream
     healthcheck:
-      # BusyBox wget lacks TLS 1.3; probe the loopback cleartext listener.
+      # BusyBox wget has no TLS 1.3, so this uses nginx.conf's plain HTTP port.
       test: ["CMD-SHELL", "wget --quiet --spider http://127.0.0.1:8080/health"]
       interval: 5s
       timeout: 3s

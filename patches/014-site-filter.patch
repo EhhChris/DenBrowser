@@ -51,8 +51,9 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   that never pass through docshell.
 #
 #   WebSocketChannel::AsyncOpenNative (netwerk/protocol/websocket/WebSocketChannel.cpp)
-#   Blocks ws:// and wss:// before admission DNS lookup so blocked hosts cannot
-#   trigger DNS queries prior to the HTTP Upgrade channel.
+#   Filters ws:// and wss:// before the WebSocket code looks up the hostname.
+#   The HTTP channel it opens later is filtered too, but only after that DNS
+#   query has gone out.
 #
 # USER-VISIBLE BLOCK MESSAGE:
 #
@@ -257,7 +258,7 @@ index fdbc2a2ad1c6..3656265afaf6 100644
      return NS_OK;
    }
 diff --git a/netwerk/protocol/websocket/WebSocketChannel.cpp b/netwerk/protocol/websocket/WebSocketChannel.cpp
-index 57187c335fe3..c85fc2b24308 100644
+index 57187c335fe3..40e4d6360d3e 100644
 --- a/netwerk/protocol/websocket/WebSocketChannel.cpp
 +++ b/netwerk/protocol/websocket/WebSocketChannel.cpp
 @@ -6,6 +6,8 @@
@@ -269,11 +270,12 @@ index 57187c335fe3..c85fc2b24308 100644
  #include "WebSocketConnectionBase.h"
  #include "WebSocketFrame.h"
  #include "WebSocketLog.h"
-@@ -3565,6 +3567,13 @@ WebSocketChannel::AsyncOpenNative(nsIURI* aURI, const nsACString& aOrigin,
+@@ -3565,6 +3567,14 @@ WebSocketChannel::AsyncOpenNative(nsIURI* aURI, const nsACString& aOrigin,
      return NS_OK;
    }
  
-+  // DenBrowser: block ws/wss before admission DNS lookup leaks blocked hostnames.
++  // DenBrowser: apply the site filter here, before the code below looks up the
++  // hostname.  The HTTP channel's own check would come after that DNS query.
 +  if (!denbrowser::SiteAllowed(mURI)) {
 +    LOG(("WebSocketChannel::AsyncOpen blocked %s by DenBrowser site filter\n",
 +         mURI->GetSpecOrDefault().get()));

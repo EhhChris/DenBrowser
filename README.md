@@ -32,11 +32,9 @@ context that they usually carry across point releases unmodified.
   `config/mozconfig`; adjust there if you're tight on disk.
 - ~20 GB free disk space for the source + build artifacts (plus up to 50 GB
   for the sccache cache, separately configurable)
-- For the attestation proxy's key material and its test tools: OpenSSL 3.5 or
-  later, the first release with ML-KEM. `scripts/gen-attest-key.sh` uses the
-  `openssl` on `PATH` when it is new enough and otherwise Python's
-  `cryptography` package, version 48 or later. See
-  [Cryptographic profile](#cryptographic-profile-cnsa-20).
+- OpenSSL 3.5 or later to generate the attestation proxy's keys and run its test
+  tools. `scripts/gen-attest-key.sh` can use Python's `cryptography` package,
+  version 48 or later, instead.
 
 ## Quick start
 
@@ -214,56 +212,34 @@ compile-time switches and the baked-in bookmarks:
 
 ### Cryptographic profile (CNSA 2.0)
 
-Between the browser and a proxy, DenBrowser uses the CNSA 2.0 set wherever it
-picks the algorithm: ML-KEM-1024 to establish keys, AES-256 to encrypt, SHA-384
-to hash. Nothing negotiates down, and no setting restores the P-256 / AES-128 /
-SHA-256 formats of earlier builds: a browser and a proxy from different sides
-of that change refuse each other.
-
-For TLS, both sides enforce the profile on proxy connections: the proxy's
-listener refuses every protocol version, cipher suite and key-exchange group
-outside the profile, and patch 027 restricts proxy-host sockets in the browser
-to TLS 1.3, `TLS_AES_256_GCM_SHA384`, and `SecP384r1MLKEM1024` (with patch 012
-blocking cross-host HTTP/2 coalescing onto or from proxy hosts). Allowed sites
-that are not behind a proxy keep stock Firefox TLS defaults.
+The browser and its proxies use the CNSA 2.0 algorithms with each other:
+ML-KEM-1024 for key exchange, AES-256 for encryption and SHA-384 for hashing.
+There is no fallback. Earlier builds used P-256, AES-128 and SHA-256, so a
+browser and a proxy from different sides of that change can't talk to each other.
 
 | Where | What is used |
 |---|---|
-| Attestation token (patch 006, `proxy/src/attest.rs`) | ML-KEM-1024 encapsulation to the proxy's key, HKDF-SHA-384, AES-256-GCM. The request body is bound by its SHA-384. |
-| Proxy TLS pin (patch 012) | SHA-384 of the certificate's SubjectPublicKeyInfo (cross-host HTTP/2 coalescing blocked for proxy hosts) |
-| Browser TLS to a proxy host (patch 027) | TLS 1.3 only, `TLS_AES_256_GCM_SHA384`, and key exchange `SecP384r1MLKEM1024` (ML-KEM-1024 combined with ECDH P-384). Non-proxy hosts keep Firefox's defaults. |
-| Proxy listener (`proxy/src/listener_tls.rs`) | TLS 1.3 only, `TLS_AES_256_GCM_SHA384`, key exchange `SecP384r1MLKEM1024` or `MLKEM1024` and nothing else, handshake signatures over SHA-384, no session tickets |
-| Proxy to upstream (`upstream_tls_profile`) | `cnsa2` by default: the listener's requirements, applied to the upstream |
-| Certificates written by `scripts/gen-*.sh` | RSA-4096 keys, signed over SHA-384 |
+| Attestation token (patch 006, `proxy/src/attest.rs`) | ML-KEM-1024, HKDF-SHA-384 and AES-256-GCM, with a SHA-384 hash of the request body |
+| Proxy TLS pin (patch 012) | SHA-384 of the certificate's SubjectPublicKeyInfo |
+| Browser to proxy (patch 027) | TLS 1.3, `TLS_AES_256_GCM_SHA384`, and `SecP384r1MLKEM1024` (ML-KEM-1024 combined with ECDH P-384) |
+| Proxy listener (`proxy/src/listener_tls.rs`) | The same, plus the `MLKEM1024` group. Handshakes are signed with SHA-384, and there are no session tickets. |
+| Proxy to upstream (`upstream_tls_profile`) | By default, the same TLS version, cipher suite and groups as the listener |
+| Certificates from `scripts/gen-*.sh` | RSA-4096 keys, signed with SHA-384 |
 
-What it does not cover:
+Some things to know:
 
-- **Certificates are the issuing CA's — with an RFC 8446 caveat.** Chain
-  verification does not reject RSA-2048 or SHA-256-signed certificates, but
-  because the listener sends no separate `signature_algorithms_cert`, strict
-  TLS 1.3 clients (such as Java JSSE or Windows Schannel) also filter their
-  mTLS client certificate's CA signature against `tls_signature_algorithms`
-  (OpenSSL/curl/Python and Firefox/NSS do not). Adding
-  `ecdsa_secp256r1_sha256` or `rsa_pss_*_sha256` also allows those algorithms
-  for handshake signing. ML-DSA-87 certificates are not used anywhere: the NSS
-  in this Firefox ESR cannot verify one, so the browser could not connect to a
-  proxy presenting it.
-- **The handshake signature follows the certificate's key.** The listener
-  signs, and has `[mtls]` clients sign, over SHA-384. RSA and ECDSA P-384 keys
-  can; ECDSA P-256 and Ed25519 keys cannot, and need
-  `[proxy].tls_signature_algorithms` widened (below).
-- **Hosts that are not behind a proxy.** An allowed site that no proxy fronts
-  is reached with stock Firefox TLS: whatever versions, cipher suites and
-  groups Firefox and the site agree on. Both patch 027 and the proxy's
-  listener apply only to proxied traffic.
-- **HTTP/3.** It is locked off (`network.http.http3.enable`). The proxy does
-  not serve it, and the TLS pin of patch 012 is not checked on HTTP/3
-  connections.
-- **Everything else that connects to a proxy** needs an ML-KEM-1024 group,
-  which OpenSSL has from 3.5: the test tools, an attestation-bypass client, a
-  monitoring probe that speaks TLS, and under `cnsa2` the upstream server.
-  `curl` needs `--curves SecP384r1MLKEM1024`; no client offers the group by
-  default.
+- Sites that aren't behind a proxy use stock Firefox TLS.
+- HTTP/3 is locked off (`network.http.http3.enable`). The proxy doesn't serve it,
+  and the browser doesn't check the TLS pin on HTTP/3 connections.
+- Your CA decides how certificates are signed. One with an RSA-2048 key or a
+  SHA-256 signature still passes chain verification.
+- RSA and ECDSA P-384 keys work without extra settings. P-256 and P-521 keys need
+  `tls_signature_algorithms` changed (see **Listener TLS** below). DenBrowser
+  can't use any other kind of key.
+- Anything else that connects to a proxy has to offer one of its groups. OpenSSL
+  has them from 3.5 but doesn't offer them by default; with curl, pass
+  `--curves SecP384r1MLKEM1024`. This affects the test tools, bypass clients and
+  TLS monitoring probes. Under `cnsa2`, the upstream needs one of the groups too.
 
 ### Attestation proxies (`site-config.json`)
 
@@ -271,13 +247,13 @@ A deployment normally fronts several partner applications, each behind its
 **own** attestation proxy with its own attestation keypair and TLS cert — no
 partner should be able to verify another partner's tokens.  The `proxies`
 array is the build-time map from *domains* to *the proxy that fronts them*,
-and it drives all four compile-time proxy features at once:
+and it sets four things for those domains:
 
-- the attestation public key used to encrypt a request's token (patch 006),
-- the TLS SPKI pin and HTTP/2 coalescing block for those domains (patch 012),
-- the Windows machine-certificate header scoping (patch 024), and
-- browser TLS 1.3 / `TLS_AES_256_GCM_SHA384` / `SecP384r1MLKEM1024` enforcement
-  on those domains (patch 027).
+- the public key that request tokens are encrypted to (patch 006),
+- the TLS pin, and a block on sharing HTTP/2 connections with other hosts
+  (patch 012),
+- whether the Windows machine certificate is sent (patch 024), and
+- the TLS settings in the table above (patch 027).
 
 ```json
 "proxies": [
@@ -410,25 +386,16 @@ tls_key = "/etc/denbrowser/partner-a-tls.key"
 `tls_cert` and `tls_key` are the PEM identity presented to the browser, and that
 certificate's SPKI must match the pin compiled into DenBrowser for this proxy.
 
-**Listener TLS.** The listener has one set of TLS parameters and no setting to
-relax them: TLS 1.3, `TLS_AES_256_GCM_SHA384`, and an ML-KEM-1024 key exchange
-(`SecP384r1MLKEM1024`, which DenBrowser offers, or `MLKEM1024`). A client that
-offers less fails the handshake. That includes a stock browser, anything built
-on OpenSSL older than 3.5, and newer clients left at their default groups. A
-client that offers more, such as older versions or other cipher suites and
-groups beside these, is held to the same parameters. DenBrowser also restricts
-proxy-host sockets to TLS 1.3, `TLS_AES_256_GCM_SHA384`, and
-`SecP384r1MLKEM1024` (patch 027).
+**Listener TLS.** The listener accepts TLS 1.3 with `TLS_AES_256_GCM_SHA384` and
+an ML-KEM-1024 key exchange (`SecP384r1MLKEM1024`, which DenBrowser uses, or
+`MLKEM1024`). No setting relaxes this, so stock browsers and clients built on
+OpenSSL older than 3.5 can't connect.
 
-The one parameter that depends on the deployment is the handshake signature,
-because the algorithm follows from the key in a certificate. The listener
-signs, and accepts from `[mtls]` clients, the SHA-384 algorithms and ML-DSA-87.
-An RSA or ECDSA P-384 key signs with one of those. An ECDSA P-256 or Ed25519
-key cannot, and the proxy refuses to start with one in `tls_cert` and fails the
-handshake of a user who presents one. If your CA issues such certificates,
-list every algorithm to allow in `tls_signature_algorithms`, an OpenSSL
-signature-algorithm list that replaces the default. The proxy also refuses to
-start when that list leaves out the algorithm its own key needs:
+What you may have to change is the list of signature algorithms, which depends on
+the keys in your certificates. RSA and ECDSA P-384 keys work with the default
+list. If `tls_cert` or your users' `[mtls]` certificates have ECDSA P-256 or P-521
+keys, set `tls_signature_algorithms` to every algorithm you want to allow. It is
+an OpenSSL signature-algorithm list and replaces the default:
 
 ```toml
 [proxy]
@@ -436,15 +403,17 @@ start when that list leaves out the algorithm its own key needs:
 tls_signature_algorithms = "mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:ecdsa_secp256r1_sha256"
 ```
 
-This governs the signature made during the handshake. Under RFC 8446 §4.2.3,
-when no separate `signature_algorithms_cert` is sent, strict TLS 1.3 clients
-(such as Java JSSE or Windows Schannel) also check their mTLS client
-certificate's CA signature against this list; OpenSSL/curl/Python and
-Firefox/NSS do not. Note that adding `ecdsa_secp256r1_sha256` or
-`rsa_pss_*_sha256` also allows those algorithms for handshake signing.
+The proxy won't start if its own key can't sign with anything on the list. It also
+won't start with an ML-DSA, Ed25519, Ed448 or RSA-PSS-only key in `tls_cert`,
+because DenBrowser can't verify those. `[mtls]` clients other than DenBrowser can
+use them if the list allows it.
 
-**Upstream TLS profile** (`upstream_tls_profile`) holds the connection to the
-upstream to a profile as well:
+The list is about signatures made during the handshake, not the CA's signature on
+a certificate. A few clients, such as Java and Windows Schannel, apply it to both
+and won't send a certificate whose CA signature isn't on the list.
+
+**Upstream TLS profile** (`upstream_tls_profile`) sets what the connection to the
+upstream has to negotiate:
 
 | Value | The upstream must negotiate |
 |---|---|
@@ -452,29 +421,26 @@ upstream to a profile as well:
 | `cnsa1` | the above, or ECDH P-384 in place of ML-KEM. TLS 1.2 is accepted with `ECDHE-ECDSA-AES256-GCM-SHA384` or `ECDHE-RSA-AES256-GCM-SHA384`. |
 | `legacy` | whatever Pingora negotiates by default; nothing is checked |
 
-The proxy offers only the profile's groups, then checks the negotiated version
-and cipher suite once the connection is up and before any part of the request
-is written. An upstream outside the profile receives nothing: the browser is
-answered `502`, the audit record is a failed `forward` with upstream error
-`UpstreamTlsProfile`, and a warning says what was negotiated. `cnsa1` and
-`legacy` are announced by a warning at every start. An upstream on OpenSSL 3.5
-or later meets `cnsa2` once it is told to offer the group; for nginx that is
-`ssl_ecdh_curve SecP384r1MLKEM1024:MLKEM1024;` (a complete example is
-`test/minimal-proxy-stack/nginx.conf`).
+The proxy checks this before it sends any of the request. If the upstream falls
+short, the browser gets a `502`, the audit record says `UpstreamTlsProfile` and
+the log says what was negotiated. `cnsa1` and `legacy` also log a warning at every
+start.
 
-Under `cnsa2` and `cnsa1`, the proxy speaks HTTP/1.1 to the upstream so a
-rejected connection is dropped immediately rather than returned to Pingora
-0.9.1's HTTP/2 idle pool. Because Pingora 0.9.1 does not expose pre-handshake
-`min_proto_version` or `cipher_list` per peer, an upstream trusted by
-`upstream_ca` (or any server under `--insecure-upstream`) that selects TLS 1.2
-static RSA can still elicit a cleartext TLS 1.2 client certificate and
-`CertificateVerify` when `upstream_present_tls_cert = true` before the
-post-handshake check rejects the connection.
+An OpenSSL-based upstream needs version 3.5 or later for `cnsa2`, and has to be
+told to offer the group. In nginx that is
+`ssl_ecdh_curve SecP384r1MLKEM1024:MLKEM1024;`, and
+`test/minimal-proxy-stack/nginx.conf` is a complete example.
 
-No profile covers the signature algorithm of the upstream's handshake. The
-proxy's TLS library offers a fixed list that prefers SHA-256, so an upstream
-that should sign over SHA-384 has to be restricted at its own end.
-`proxy/proxy.example.toml` documents both settings in full.
+Pingora 0.9.1 causes three limitations:
+
+- The proxy uses HTTP/1.1 to the upstream under `cnsa2` and `cnsa1`. Over HTTP/2,
+  Pingora would reuse a connection the proxy had rejected.
+- The TLS version and cipher suite can only be checked after the handshake. With
+  `upstream_present_tls_cert` on, an upstream that picks a TLS 1.2 cipher suite
+  outside the profile sees the proxy's client certificate, unencrypted, before the
+  proxy hangs up.
+- No profile covers the algorithm the upstream signs with. Pingora asks for SHA-256
+  first, so an upstream that should use SHA-384 has to enforce that itself.
 
 Upstream certificate and hostname verification are enabled by default, using
 Pingora/OpenSSL's system CA trust store. To trust a private upstream CA, set
@@ -541,9 +507,7 @@ upstream_present_tls_cert = true
 - The whole chain in `tls_cert` is sent, leaf first, with the key loaded once at
   startup (passphrase included); restart the proxy after replacing either file.
 - The upstream must trust the issuing CA for client certificates, and the
-  certificate must allow that use. Because Pingora uses a fixed upstream
-  signature-algorithm list, only RSA and ECDSA P-256/P-384/P-521 listener keys
-  are supported with `upstream_present_tls_cert`. One whose `extendedKeyUsage` lists only
+  certificate must allow that use. One whose `extendedKeyUsage` lists only
   `serverAuth`, as web-server certificates often do, is refused by an
   OpenSSL-based upstream: it logs `unsuitable certificate purpose` and the proxy
   logs TLS alert 43, `unsupported certificate`. The proxy warns at startup when
@@ -704,7 +668,9 @@ touched, so floods are shed cheaply.
   pattern is throttled independently of the others and of the universal cap.
   `pattern` is a glob matched against `"{host}{path}"` (where `*` matches any run
   of characters, including `/`); rules are evaluated top-to-bottom, first match
-  wins.  Counting uses `pingora-limits`' sliding-window estimator.
+  wins.  Paths are case-sensitive.  The host is lowercased and loses any trailing
+  dot before matching, so write hostnames that way: `*.Example.com/*` does not
+  match `app.example.com/`.  Counting uses `pingora-limits`' sliding-window estimator.
 
   ```toml
   [rate_limiting]
@@ -765,12 +731,11 @@ none of the others:
   handshake and cost a second, full handshake.  A resumed handshake does not
   re-verify the client certificate: the identity recorded for the connection is
   the one verified at the full handshake that created the session, and sessions
-  live for OpenSSL's default of two hours.  Sessions are kept in the proxy's
-  memory (OpenSSL's default cache of 20,000) and the client is handed only an
-  identifier: OpenSSL encrypts a self-contained session ticket with AES-256-CBC
-  and HMAC-SHA-256, which is outside the TLS profile, so none is issued.  A
-  resumed handshake still does a fresh ML-KEM-1024 key exchange.  No 0-RTT data
-  is accepted, and a proxy restart invalidates every session.
+  live for OpenSSL's default of two hours.  The proxy keeps them in memory, up to
+  20,480 at a time, so a restart drops them all.  It doesn't issue session tickets,
+  because OpenSSL encrypts those with AES-256-CBC and HMAC-SHA-256.  A resumed
+  handshake still does a new ML-KEM-1024 key exchange, and no 0-RTT data is
+  accepted.
 
 **Machine identity** (`[machine_identity]`) records *which workstation* a
 request came from.  The browser sends its machine certificate as base64 DER in
@@ -1072,9 +1037,9 @@ for navigation.
 | 009 | `denbrowser-branding` | DenBrowser branding directory (icons, brand strings, Windows installer assets, Visual Elements manifest). |
 | 010 | `disable-diagnostics` | Replace `TelemetryReportingPolicy.dataSubmissionEnabled` getter with `return false`; short-circuit `TelemetryController.setupTelemetry` to a no-op. |
 | 011 | `disable-extensions` | Filter addon install locations to `SCOPE_APPLICATION` only; throw on any `AddonInstall.install()` call regardless of state. |
-| 012 | `pin-proxy-tls` | Pin each attestation proxy's TLS SPKI (sha384) into the build — the pin column of patch 006's proxy table, so every partner proxy is pinned to its own cert; abort the handshake in `AuthCertificateHook` before any application data flows if the leaf cert doesn't match. Also exports `IsProxyHost()` and blocks cross-host HTTP/2 connection coalescing in `CommonSocketControl::IsAcceptableForHost()` whenever either host belongs to the proxy table. |
+| 012 | `pin-proxy-tls` | Pin each attestation proxy's TLS SPKI (sha384) into the build — the pin column of patch 006's proxy table, so every partner proxy is pinned to its own cert; abort the handshake in `AuthCertificateHook` before any application data flows if the leaf cert doesn't match. Also stops Firefox from reusing an HTTP/2 connection for another hostname when either one is a proxy host. |
 | 013 | `disable-sync` | Hardcode `WeaveService.enabled` and `FXA_ENABLED` to `false`; remove the Sync preferences pane and Synced-Tabs sidebar entries from the UI. |
-| 014 | `site-filter` | Compile-time whitelist/blacklist enforcement in `nsDocShell::InternalLoad` for the navigation error page and `nsHttpChannel::AsyncOpen` for all HTTP(S) requests; localize the "blocked page" message. |
+| 014 | `site-filter` | Compile-time whitelist/blacklist enforcement in `nsDocShell::InternalLoad` for the navigation error page, `nsHttpChannel::AsyncOpen` for all HTTP(S) requests, and `WebSocketChannel::AsyncOpenNative` for `ws:`/`wss:` before their DNS lookup; localize the "blocked page" message. |
 | 015 | `strip-blocked-args` | Strip security-sensitive CLI flags (`--profile`, `--marionette`, `--remote-debugging-port`, `--screenshot`, `--headless`, `--safe-mode`, `--jsdebugger`, …) **and** environment variables (`MOZ_LOG`, `SSLKEYLOGFILE`, `MOZ_DISABLE_*_SANDBOX`, `MOZ_PROFILER_STARTUP*`, `MOZ_CRASHREPORTER*`, …) from the process before any Firefox code reads them.  Also unwraps registered `den:` links to the http(s) URL they carry (see [`den:` links](#opening-links-from-other-applications-den-links)).  Regenerate per-ESR via `scripts/gen-015-patch.sh`. |
 | 016 | `fixed-window-title` | Override `nsCocoaWindow::SetTitle` / Windows + GTK `nsWindow::SetTitle` to substitute the constant string `"DenBrowser"` for the page-supplied title — prevents page-title leakage through `CGWindowListCopyWindowInfo`, `EnumWindows`/`GetWindowTextW`, `_NET_WM_NAME`, etc. |
 | 017 | `compile-in-lockprefs` | Generate a C++ function (`SetupDenBrowserLockdown`) from `config/mozilla.cfg` and call it before default preference files are loaded. Locks every pref directly in `libxul`; production builds exclude AutoConfig and do not install its runtime files. Regenerate per-ESR (and on every `mozilla.cfg` edit) via `scripts/gen-017-patch.sh`. Skipped in `--dev` builds. |
@@ -1086,6 +1051,6 @@ for navigation.
 | 024 | `windows-machine-certificate-header` | Read the current workstation certificate's public DER from the Windows managed/ordinary Personal stores, require its CN to match the local Windows hostname, and attach it as `X-DenBrowser-Machine-Cert` only on requests claimed by the attestation proxy table. Caller-supplied values are stripped to prevent spoofing and redirect leakage; no private key is opened. |
 | 025 | `protect-process-memory` | Give the main browser and Firefox-owned Windows children a protected creation-time DACL that denies ordinary same-user `PROCESS_VM_READ`, DACL rewrite, and owner rewrite opens while preserving Firefox broker IPC. Blocks Task Manager/ordinary external minidumps; custom handle duplication, creator handles, enabled debug privilege, and kernel access remain out of scope. Skipped in `--dev` builds, which skip 015 that it builds on. |
 | 026 | `restrict-remote-commands` | Hold command lines that reach a running browser through its remote window (`WM_COPYDATA`, which any same-user process can send) to the launcher's grammar: the binary alone or `-osint -url http(s)://…`, checked with patch 015's URL rules. Legacy v2 messages and every other flag (`-new-window`, `-chrome`, `-file`, …) are refused, and the sender's working directory is ignored. Synthetic input, UI Automation, and a same-user process impersonating the remote window remain out of scope. Skipped in `--dev` builds, which skip 015 that it builds on. |
-| 027 | `cnsa-tls-groups` | On connections to hosts in the proxy table (`denbrowser::IsProxyHost`), force TLS 1.3 only (skipping `BE_CONSERVATIVE`, max-version flags, and TLS-intolerance downgrades), restrict TLS 1.3 cipher suites to `TLS_AES_256_GCM_SHA384`, and offer `SecP384r1MLKEM1024` as the sole named group and key share. Connections to every other host keep stock Firefox TLS defaults. Builds on 006 and 012. Applied in `--dev` builds too. |
+| 027 | `cnsa-tls-groups` | Allow only TLS 1.3, `TLS_AES_256_GCM_SHA384` and `SecP384r1MLKEM1024` on connections to proxy hosts, with none of Firefox's fallbacks to older TLS versions. Other hosts keep the Firefox defaults. Needs 006 and 012. |
 
 ---

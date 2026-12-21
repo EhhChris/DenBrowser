@@ -309,7 +309,7 @@ def spki_sha384_from_cert(cert_path, name):
     except subprocess.CalledProcessError as exc:
         die(f'proxy "{name}": openssl could not read {cert_path}: '
             f'{exc.stderr.strip()}')
-    # Strictly extract the BEGIN/END PUBLIC KEY block and verify DER SEQUENCE.
+    # The body of the PUBLIC KEY block is the DER SubjectPublicKeyInfo.
     match = re.search(
         r'-----BEGIN PUBLIC KEY-----\s*(.*?)\s*-----END PUBLIC KEY-----',
         pem, re.DOTALL)
@@ -483,7 +483,7 @@ out.append('// ── DEN END: PROXY_TABLE ──')
 
 with open(src_path, encoding='utf-8') as f:
     content = f.read()
-# Guard against --skip-patches leaving an older patch 006/012 in the tree.
+# --skip-patches can leave an older patch 006 or 012 in the tree.
 if '"denbrowser-attest:v3\\n"' not in content:
     die(f'{src_path} does not implement the v3 attestation token.\n'
         '       The source tree carries an older patch 006; run the build '

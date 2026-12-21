@@ -1,6 +1,6 @@
-# OpenSSL 3.5+ config for DenBrowser test clients: offers only ML-KEM-1024 TLS
-# groups (Python's ssl module cannot set groups via API). Loaded via
-# OPENSSL_CONF before importing ssl/hashlib in test_roundtrip.py.
+# Makes the Python test clients offer the proxy's ML-KEM-1024 TLS groups, because
+# Python 3.13's ssl module can't set them. The scripts point OPENSSL_CONF here
+# before they import anything that loads OpenSSL. Needs OpenSSL 3.5 or later.
 
 openssl_conf = openssl_init
 

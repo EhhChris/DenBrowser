@@ -12,8 +12,8 @@
 #   (test/attestation/test_roundtrip.py and the proxy stress tester) can present
 #   it exactly as a real browser would.
 #
-#   RSA-4096 keys signed over SHA-384 (satisfies the proxy's default
-#   [proxy].tls_signature_algorithms as rsa_pss_rsae_sha384).
+#   Keys are RSA-4096 and certificates are signed with SHA-384, which the
+#   proxy's default [proxy].tls_signature_algorithms accepts.
 #
 #   Unlike the attestation public key (gen-attest-key.sh) and the TLS SPKI pin
 #   (gen-proxy-tls.sh), nothing here is baked into the browser build — this is

@@ -1,8 +1,9 @@
-//! ML-KEM-1024 (FIPS 203) key establishment for attestation tokens.
+//! ML-KEM-1024 (FIPS 203), which sets up the key for each attestation token.
 //!
-//! Parses PKCS#8 PEM keys via OpenSSL (seed, expanded, or both) and calls
-//! `EVP_PKEY_{encapsulate,decapsulate}` via `openssl-sys` because the `openssl`
-//! crate does not wrap KEM operations.
+//! OpenSSL does the work.  The `openssl` crate has no KEM functions, so this
+//! calls `EVP_PKEY_encapsulate` and `EVP_PKEY_decapsulate` through
+//! `openssl-sys`.  Private keys are PKCS#8 PEM and may hold the seed, the
+//! expanded key or both.
 
 use std::ptr;
 
@@ -50,7 +51,7 @@ impl std::fmt::Debug for SharedSecret {
     }
 }
 
-/// Convert an OpenSSL `EVP` return code (> 0) into a `Result`.
+/// The `EVP_PKEY_*` functions return a positive number on success.
 fn cvt(ret: std::ffi::c_int) -> Result<(), ErrorStack> {
     if ret > 0 {
         Ok(())
@@ -63,10 +64,10 @@ fn cvt(ret: std::ffi::c_int) -> Result<(), ErrorStack> {
 pub struct DecapsulationKey(PKey<Private>);
 
 impl DecapsulationKey {
-    /// Parse an unencrypted PKCS#8 PEM ML-KEM-1024 private key and run a
-    /// startup self-test round trip.
+    /// Parse an unencrypted PKCS#8 PEM key and check that it recovers a secret
+    /// encapsulated to its own public half.
     pub fn from_pem(pem: &[u8]) -> anyhow::Result<Self> {
-        // Callback prevents OpenSSL from prompting on stdin for encrypted keys.
+        // Without a callback, OpenSSL asks for a passphrase on the terminal.
         let mut encrypted = false;
         let parsed = PKey::private_key_from_pem_callback(pem, |_| {
             encrypted = true;
@@ -115,9 +116,9 @@ impl DecapsulationKey {
 
     /// Recover the shared secret for `ciphertext`.
     ///
-    /// ML-KEM rejects implicitly: a mismatched ciphertext yields a pseudorandom
-    /// secret (caught by GCM authentication). `Err` means wrong length or an
-    /// OpenSSL failure.
+    /// A ciphertext made for another key is not an error here.  ML-KEM returns a
+    /// random-looking secret for it, and decrypting the token then fails.  `Err`
+    /// means the ciphertext has the wrong length or OpenSSL failed.
     pub fn decapsulate(&self, ciphertext: &[u8]) -> anyhow::Result<SharedSecret> {
         if ciphertext.len() != CIPHERTEXT_LEN {
             anyhow::bail!(

@@ -66,7 +66,7 @@ const TOKEN_MIN_LEN: usize = CT_OFFSET + 1 + TAG_LEN;
 
 const AES_KEY_LEN: usize = 32;
 
-/// HKDF `info` binding the AES-256-GCM key to protocol v3; matches patch 006.
+/// HKDF `info` for the token key.  The browser (patch 006) uses the same bytes.
 const KDF_INFO: &[u8] = b"denbrowser-attest:v3 aes-256-gcm key";
 
 const PLAINTEXT_PREFIX: &[u8] = b"denbrowser-attest:v3";
@@ -177,8 +177,8 @@ fn derive_aes_key(
     Ok(key)
 }
 
-/// Decapsulate, derive the AES key, and AES-256-GCM decrypt `ct_tag`.
-/// Returns `None` on auth failure (including foreign keys via implicit rejection).
+/// Decrypt a token with `key`.  `None` when that fails, as it does for a token
+/// made for another key.
 fn decrypt(
     key: &DecapsulationKey,
     kem_ct: &[u8; kem::CIPHERTEXT_LEN],
@@ -801,7 +801,7 @@ pub(crate) mod tests {
         buf
     }
 
-    /// Independent RFC 5869 HKDF-SHA-384 implementation for testing [`derive_aes_key`].
+    /// RFC 5869 written out over plain HMAC, to check [`derive_aes_key`] against.
     fn kdf(shared: &[u8; kem::SHARED_SECRET_LEN]) -> [u8; AES_KEY_LEN] {
         let hmac = |key: &[u8], parts: &[&[u8]]| -> Vec<u8> {
             let key = PKey::hmac(key).unwrap();
@@ -816,7 +816,7 @@ pub(crate) mod tests {
         okm[..AES_KEY_LEN].try_into().unwrap()
     }
 
-    /// Mirrors DenBrowserAttest.cpp::AddAttestHeaders — produces a v3 token.
+    /// Build a token the way `AddAttestHeaders` in DenBrowserAttest.cpp does.
     pub(crate) fn make_token(
         proxy_pub: &EncapsulationKey,
         nonce_b64: &str,
@@ -854,7 +854,7 @@ pub(crate) mod tests {
         seal(proxy_pub, plaintext.as_bytes())
     }
 
-    /// A token carrying `plaintext`, whatever it is, for `proxy_pub`.
+    /// A token for `proxy_pub` with `plaintext` inside.
     fn seal(proxy_pub: &EncapsulationKey, plaintext: &[u8]) -> String {
         let (kem_ct, shared) = proxy_pub.encapsulate().unwrap();
         let iv = [0u8; IV_LEN]; // fixed IV is fine for unit tests
@@ -1232,11 +1232,11 @@ pub(crate) mod tests {
 
     // ── Interoperability with the browser's library ─────────────────────────
 
-    /// Cross-library vector minted by NSS 3.125.1 (`PK11_Encapsulate`,
-    /// `PK11_Derive`/`CKM_HKDF_DERIVE`, `PK11_Encrypt`/`CKM_AES_GCM`).
+    /// A token made with NSS 3.125.1 through the calls the browser uses
+    /// (`PK11_Encapsulate`, `PK11_Derive`, `PK11_Encrypt`).
     const NSS_TOKEN: &str = include_str!("testdata/attest-v3-nss-token.b64");
 
-    /// Test-vector private key for `NSS_TOKEN`.
+    /// The private key `NSS_TOKEN` was made for; used only by this test.
     const NSS_TOKEN_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
         MFQCAQAwCwYJYIZIAWUDBAQDBEKAQM8QwAzRQshZVBz7E46+fJ85LJ/TEhIMFNZ2\n\
         M4OjdHx7TFsGrqcRby+2K2u2s6SuHRxiR/vr+cGZUHtZyzs8iKo=\n\
@@ -1274,7 +1274,7 @@ pub(crate) mod tests {
         let binding = check_plaintext(&plaintext, &inputs).unwrap();
         assert!(matches!(binding, BodyBinding::Hash(h) if h == body_hash(b"hello")));
 
-        // Through the front door only its age stands against it.
+        // `verify_headers` refuses it only because its timestamp is old.
         let v = Verifier::from_pem(NSS_TOKEN_KEY).unwrap();
         assert!(matches!(
             v.verify_headers(&inputs, None),

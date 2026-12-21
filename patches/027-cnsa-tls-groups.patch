@@ -4,28 +4,26 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 # PATCH: 027-cnsa-tls-groups
 #
-# PURPOSE: Enforce the CNSA 2.0 TLS profile on connections to DenBrowser
-#          proxy hosts while leaving non-proxy hosts at stock Firefox defaults.
+# PURPOSE: Use the CNSA 2.0 TLS settings for connections to DenBrowser proxies.
 #
 # BEHAVIOR:
-#   For a host claimed by the build-time proxy table (denbrowser::IsProxyHost):
-#   - Forces TLS 1.3 only (skipping BE_CONSERVATIVE, max-version flags, and
-#     TLS intolerance downgrades to TLS 1.2 / static RSA).
-#   - Restricts TLS 1.3 cipher suites to TLS_AES_256_GCM_SHA384 only.
-#   - Offers SecP384r1MLKEM1024 (4589 / 0x11ED) as the sole named group and
-#     key share.
-#   Every other host keeps Firefox's stock TLS versions, cipher suites, and
-#   named groups unchanged.
+#   For a host in the build-time proxy table, the browser offers only:
+#   - TLS 1.3.  Firefox can lower the maximum version for some connections
+#     (BE_CONSERVATIVE, the provider's version flags, and retries after a failed
+#     handshake).  None of that applies to proxy hosts.
+#   - TLS_AES_256_GCM_SHA384.
+#   - SecP384r1MLKEM1024 (4589, 0x11ED), as the only group and key share.
 #
-# Depends on 006 and 012 (which exports denbrowser::IsProxyHost() and blocks
-# cross-host HTTP/2 connection coalescing for proxy hosts).
+#   Other hosts keep the Firefox defaults.
+#
+# Needs 012 for denbrowser::IsProxyHost(), and 012 needs 006.
 #
 # FILES MODIFIED:
 #   security/manager/ssl/nsNSSIOLayer.cpp
 
 
 diff --git a/security/manager/ssl/nsNSSIOLayer.cpp b/security/manager/ssl/nsNSSIOLayer.cpp
-index 46de961b37f6..e72ca9cf643b 100644
+index 46de961b37f6..e587a8173e51 100644
 --- a/security/manager/ssl/nsNSSIOLayer.cpp
 +++ b/security/manager/ssl/nsNSSIOLayer.cpp
 @@ -9,6 +9,7 @@
@@ -55,8 +53,8 @@ index 46de961b37f6..e72ca9cf643b 100644
 +  const bool isProxyHost = denbrowser::IsProxyHost(infoObject->GetHostName());
 +  uint16_t maxEnabledVersion = range.max;
 +  if (isProxyHost) {
-+    // DenBrowser: force TLS 1.3 and skip BE_CONSERVATIVE / intolerance downgrades
-+    // so proxy hosts cannot fall back to TLS 1.2 static RSA.
++    // DenBrowser: proxies speak only TLS 1.3, so skip everything in the other
++    // branch that can lower the version.
 +    range.min = SSL_LIBRARY_VERSION_TLS_1_3;
 +    range.max = SSL_LIBRARY_VERSION_TLS_1_3;
 +    maxEnabledVersion = range.max;
