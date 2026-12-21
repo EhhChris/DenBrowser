@@ -268,7 +268,7 @@
         },
         {
           "const": "token_malformed",
-          "description": "X-DenBrowser-Token is not base64, is too short, or does not carry a valid EC point. HTTP 403.",
+          "description": "X-DenBrowser-Token is not base64 or is too short. HTTP 403.",
           "x-stage": "attestation_token",
           "x-risk": "high"
         },

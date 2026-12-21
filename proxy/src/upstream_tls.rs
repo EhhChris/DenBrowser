@@ -22,41 +22,34 @@
 //!
 //! # The TLS profile
 //!
-//! `[proxy].upstream_tls_profile` names the least the connection may
-//! negotiate (see [`UpstreamTlsProfile`]).  It is enforced in two places,
-//! because pingora builds the ClientHello and lets a caller choose only the
-//! key-establishment groups in it:
+//! `[proxy].upstream_tls_profile` is enforced in two places because Pingora
+//! 0.9.1 only lets callers override ClientHello groups per peer:
 //!
-//! - **Groups, in the offer.**  [`UpstreamTls::apply`] replaces the groups
-//!   pingora would offer with the profile's.  The upstream can only pick from
-//!   what it was offered, so under `cnsa2` no key is ever established without
-//!   ML-KEM-1024.
-//! - **Protocol version and cipher suite, after the handshake.**  pingora's
-//!   ClientHello still lists TLS 1.0 to 1.3 and its own cipher suites,
-//!   whatever the profile.  [`UpstreamTls::check`] therefore compares what was
-//!   negotiated with the profile once the connection is up, and `main` calls it
-//!   from `connected_to_upstream`, which runs before any part of the request
-//!   is written, for a pooled connection as for a new one.  A connection that
-//!   falls short is dropped and the request answered 502.
+//! - **Groups (`apply`)**: replaces the offered groups with the profile's.
+//! - **Version and cipher (`check`)**: called in `connected_to_upstream`
+//!   before any request bytes are written (new or pooled). Under `cnsa2` and
+//!   `cnsa1`, `main` uses HTTP/1.1 upstream so rejected connections drop
+//!   immediately instead of returning to Pingora 0.9.1's HTTP/2 idle pool.
+//!   Because Pingora 0.9.1 does not expose pre-handshake `min_proto_version` or
+//!   `cipher_list` per peer, an upstream trusted by `upstream_ca` (or any
+//!   server under `--insecure-upstream`) that selects TLS 1.2 static RSA can
+//!   still elicit a cleartext TLS 1.2 client certificate and `CertificateVerify`
+//!   when `upstream_present_tls_cert = true` before rejection.
 //!
-//! One parameter is out of reach: the **signature algorithm of the
-//! handshake**.  pingora offers a fixed list that puts the SHA-256 algorithms
-//! first, includes none for ML-DSA, and cannot be changed per peer; it is not
-//! reported after the handshake either.  So an upstream with an RSA key
-//! usually signs its handshake as `rsa_pss_rsae_sha256`, under every profile,
-//! unless the upstream itself is configured to prefer or require SHA-384
-//! (under TLS 1.3 an ECDSA P-384 key always signs over SHA-384).  Key
-//! establishment and record protection are what the profiles guarantee.
+//! Pingora's fixed upstream signature-algorithm list puts SHA-256 first and
+//! omits ML-DSA, `rsa_pss_pss_*`, and Ed25519/Ed448, so RSA upstreams typically
+//! sign over SHA-256 unless restricted on the upstream side.
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use openssl::nid::Nid;
 use openssl::stack::Stack;
 use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::verify::X509VerifyFlags;
 use openssl::x509::{X509PurposeId, X509StoreContext};
 use pingora_core::protocols::tls::{CaType, SslDigest};
-use pingora_core::tls::pkey::{PKey, Private};
+use pingora_core::tls::pkey::{Id, PKey, PKeyRef, Private};
 use pingora_core::tls::x509::X509;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::utils::tls::CertKey;
@@ -65,23 +58,19 @@ use tracing::warn;
 use crate::config::{ProxyConfig, UpstreamTlsProfile};
 use crate::listener_tls;
 
-/// What the `cnsa1` profile offers: the `cnsa2` groups first, then ECDH on
-/// P-384 for an upstream without ML-KEM.  P-384 is the only classical group in
-/// the offer, so it is also the only curve a TLS 1.2 handshake can use.
+/// `cnsa1` groups: ML-KEM-1024 first, then P-384 fallback.
 const CNSA1_GROUPS: &str = "SecP384r1MLKEM1024:MLKEM1024:secp384r1";
 
-/// The TLS 1.2 cipher suites of CNSA 1.0 (RFC 9151), by OpenSSL's names.
+/// CNSA 1.0 TLS 1.2 cipher suites (RFC 9151).
 const CNSA1_TLS12_SUITES: [&str; 2] = [
     "ECDHE-ECDSA-AES256-GCM-SHA384",
     "ECDHE-RSA-AES256-GCM-SHA384",
 ];
 
-/// Protocol versions as OpenSSL, and so pingora's digest, names them.
 const TLS13: &str = "TLSv1.3";
 const TLS12: &str = "TLSv1.2";
 
-/// The groups offered to the upstream under `profile`; `None` leaves the
-/// offer to OpenSSL's default list.
+/// Groups offered under `profile`; `None` keeps OpenSSL's default.
 fn groups(profile: UpstreamTlsProfile) -> Option<&'static str> {
     match profile {
         UpstreamTlsProfile::Cnsa2 => Some(listener_tls::GROUPS),
@@ -90,8 +79,8 @@ fn groups(profile: UpstreamTlsProfile) -> Option<&'static str> {
     }
 }
 
-/// Whether `profile` lets a request travel over a connection that negotiated
-/// `version` and `cipher`.  The group needs no check: see the module docs.
+/// Whether `profile` allows `(version, cipher)`. Static RSA is rejected, so
+/// every accepted connection negotiated a group offered by `apply`.
 fn permits(profile: UpstreamTlsProfile, version: &str, cipher: &str) -> bool {
     let tls13 = version == TLS13 && cipher == listener_tls::CIPHERSUITE;
     match profile {
@@ -129,6 +118,7 @@ impl UpstreamTls {
         tls_key: &PKey<Private>,
         insecure: bool,
     ) -> anyhow::Result<Self> {
+        let profile = cfg.upstream_tls_profile()?;
         let ca_certs = if cfg.upstream_ca.is_empty() {
             None
         } else {
@@ -144,6 +134,13 @@ impl UpstreamTls {
         };
 
         let client_cert = if cfg.upstream_present_tls_cert {
+            if !upstream_sigalg_supports_key(tls_key) {
+                anyhow::bail!(
+                    "[proxy].upstream_present_tls_cert cannot use this [proxy].tls_key — \
+                     Pingora's fixed upstream signature algorithm list supports only RSA and \
+                     ECDSA P-256/P-384/P-521 keys (not ML-DSA, RSA-PSS-restricted, Ed25519, or Ed448)"
+                );
+            }
             let path = &cfg.tls_cert;
             let pem = std::fs::read(path)
                 .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_cert {path}: {e}"))?;
@@ -176,7 +173,7 @@ impl UpstreamTls {
             client_cert,
             verify_hostname: !cfg.upstream_skip_hostname_verification,
             insecure,
-            profile: cfg.upstream_tls_profile,
+            profile,
         })
     }
 
@@ -204,13 +201,8 @@ impl UpstreamTls {
         peer.options.curves = groups(self.profile).map(Cow::Borrowed);
     }
 
-    /// Whether the upstream connection described by `tls` may carry a request
-    /// under the configured profile; `Err` says what it negotiated instead.
-    ///
-    /// `tls` is the connection's TLS digest as pingora hands it to
-    /// `connected_to_upstream`.  A connection without one is not TLS at all,
-    /// which only the `legacy` profile lets through; `main` never asks pingora
-    /// for such a connection.
+    /// Check negotiated TLS parameters from `connected_to_upstream`. `None`
+    /// (non-TLS) is rejected except under `legacy`.
     pub fn check(&self, tls: Option<&SslDigest>) -> Result<(), String> {
         let profile = self.profile;
         let negotiated = match tls {
@@ -224,6 +216,17 @@ impl UpstreamTls {
              does not allow",
             profile.name()
         ))
+    }
+}
+
+fn upstream_sigalg_supports_key(key: &PKeyRef<Private>) -> bool {
+    match key.id() {
+        Id::RSA => true,
+        Id::EC => matches!(
+            key.ec_key().ok().and_then(|ec| ec.group().curve_name()),
+            Some(Nid::X9_62_PRIME256V1 | Nid::SECP384R1 | Nid::SECP521R1)
+        ),
+        _ => false,
     }
 }
 
@@ -855,6 +858,32 @@ mod tests {
     }
 
     #[test]
+    fn upstream_present_tls_cert_rejects_keys_outside_pingora_sigalg_list() {
+        use openssl::pkey::KeyType;
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = write_bundle(&dir, "proxy-tls.crt", &[&certificate("proxy.test", None).0]);
+        let ed25519 = PKey::generate_ed25519().unwrap();
+        let mldsa87 = PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &[7; 32]).unwrap();
+        let on = ProxyConfig {
+            tls_cert: cert_path.clone(),
+            upstream_present_tls_cert: true,
+            ..ProxyConfig::default()
+        };
+        let off = ProxyConfig {
+            tls_cert: cert_path,
+            upstream_present_tls_cert: false,
+            ..ProxyConfig::default()
+        };
+        for key in [&ed25519, &mldsa87] {
+            let err = UpstreamTls::from_config(&on, key, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("[proxy].upstream_present_tls_cert"), "{err}");
+            assert!(UpstreamTls::from_config(&off, key, false).is_ok());
+        }
+    }
+
+    #[test]
     fn certificates_usable_for_client_authentication_are_not_flagged() {
         let ca = certificate("Private CA", None);
         for eku in [Eku::ServerAndClient, Eku::Absent] {
@@ -889,7 +918,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = ProxyConfig {
             upstream_ca: write_bundle(&dir, "upstream-ca.pem", &[ca]),
-            upstream_tls_profile: profile,
+            upstream_tls_profile: profile.name().to_owned(),
             ..ProxyConfig::default()
         };
         UpstreamTls::from_config(&cfg, &unused_key(), false).unwrap()
@@ -1082,8 +1111,7 @@ mod tests {
                 ],
             ),
             (
-                // No group is involved, so the offer cannot rule this one out:
-                // only the check after the handshake does.
+                // Static RSA ignores offered groups; only post-handshake check rejects it.
                 "TLS 1.2 with RSA key transport",
                 |a| {
                     a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();

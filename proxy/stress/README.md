@@ -51,11 +51,11 @@ The proxy's listener accepts TLS 1.3 with an ML-KEM-1024 key exchange only, so
 the Python running this tool must have an `ssl` module built on OpenSSL 3.5 or
 later (`python3 -c "import ssl; print(ssl.OPENSSL_VERSION)"`). The tool selects
 the TLS groups itself, through `test/attestation/openssl-cnsa.cnf`; run it from
-a full checkout so that file is found. `cryptography` 47 is the first release
-with ML-KEM.
+a full checkout so that file is found. `cryptography` 48 is the first release
+with ML-KEM on OpenSSL 3.5+ (and PyPI wheels).
 
 ```bash
-pip install "cryptography>=47" requests
+pip install "cryptography>=48" requests
 
 # One-time key + cert material (writes to build/, gitignored):
 scripts/gen-attest-key.sh
@@ -83,7 +83,8 @@ the secrets are already mounted:
 scripts/gen-proxy-tls.sh --name compose-proxy --host proxy --san localhost
 scripts/gen-machine-cert.sh --cn machine-client
 docker compose -f test/minimal-proxy-stack/compose.yml up --build -d
-docker compose -f test/minimal-proxy-stack/compose.yml run --use-aliases --rm \
+docker compose -f test/minimal-proxy-stack/compose.yml run --build --use-aliases --rm \
+  -e OPENSSL_CONF=/usr/local/bin/openssl-cnsa.cnf \
   -v "$PWD/proxy/stress:/stress:ro" --entrypoint python3 machine-client \
   -u /stress/denbrowser_stress.py --host proxy -m valid -c 20 -d 10
 ```
@@ -201,7 +202,7 @@ single instance is overwhelmed" answer.
 
 - **This Python generator is usually the bottleneck, not the proxy.** In local
   measurement (4 vCPU Xeon @ 2.10 GHz, 16 GiB; an earlier build, before rate
-  limiting and machine identity existed) the proxy stayed remarkably light
+  limiting, machine identity, and CNSA 2.0 crypto) the proxy stayed remarkably light
   while *the client* saturated:
 
   | Load (12s)              | req/s        | proxy CPU  | proxy RSS | box busy   |

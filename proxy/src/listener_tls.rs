@@ -1,35 +1,20 @@
-//! The TLS parameters of the listener: what a browser, or any other client,
-//! must negotiate to reach this proxy.
+//! Listener TLS parameters (CNSA 2.0 profile):
 //!
-//! There is one set, the CNSA 2.0 algorithms as far as TLS 1.3 carries them
-//! today, and no setting relaxes the first three:
-//!
-//! - **TLS 1.3** only.
-//! - **`TLS_AES_256_GCM_SHA384`** only, which also makes SHA-384 the hash of
-//!   the handshake's key schedule.
-//! - **ML-KEM-1024** for key establishment: `SecP384r1MLKEM1024`, its hybrid
-//!   with ECDH on P-384, which is the group DenBrowser offers (patch 027), or
-//!   `MLKEM1024` on its own for a client that has it.  There is no classical
-//!   group to fall back to, so a client without ML-KEM-1024 cannot connect.
-//! - **Handshake signatures over SHA-384**, from [`SIGNATURE_ALGORITHMS`]: the
-//!   algorithms this proxy signs its own handshake with and accepts from a
-//!   client certificate.  Which one applies follows from the key in the
-//!   certificate, and certificates come from a CA the operator may not
-//!   control, so this is the one parameter with a setting:
+//! - TLS 1.3 only, `TLS_AES_256_GCM_SHA384` only.
+//! - Key exchange: `SecP384r1MLKEM1024` or `MLKEM1024` only (no classical fallback).
+//! - Handshake signatures: [`SIGNATURE_ALGORITHMS`] (SHA-384), overridable via
 //!   `[proxy].tls_signature_algorithms`.
-//! - **Resumption from server-side state**, not session tickets.  OpenSSL
-//!   protects a ticket with AES-256-CBC and HMAC-SHA-256 under a key of its
-//!   own, which would put a session's secrets behind SHA-256; with tickets off
-//!   the client is handed a reference to a session this process keeps in
-//!   memory.  A resumed TLS 1.3 handshake still runs a fresh key exchange in
-//!   one of the groups above.
+//! - `NO_TICKET`: stateful in-memory resumption instead of OpenSSL's
+//!   AES-256-CBC/HMAC-SHA-256 session tickets.
 //!
-//! What a certificate's own key and its CA's signature may be is not decided
-//! here.  The list restricts the signatures made *during the handshake*; the
-//! chains are verified as before (see `mtls`).
+//! Without `signature_algorithms_cert`, strict RFC 8446 §4.2.3 clients also
+//! filter their mTLS client certificate chain signatures against this list.
 
+use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{Id, KeyType, PKeyRef, Private};
+use openssl::rsa::Padding;
+use openssl::sign::{RsaPssSaltlen, Signer};
 use pingora_core::tls::ssl::{SslContextBuilder, SslOptions, SslVersion};
 
 /// The one TLS 1.3 cipher suite the listener offers.
@@ -39,23 +24,14 @@ pub const CIPHERSUITE: &str = "TLS_AES_256_GCM_SHA384";
 /// preference.  Also what the `cnsa2` upstream profile offers its upstream.
 pub const GROUPS: &str = "SecP384r1MLKEM1024:MLKEM1024";
 
-/// The default for `[proxy].tls_signature_algorithms`: ML-DSA-87, and the
-/// CNSA 1.0 algorithms of RFC 9151 for the certificates in use until then
-/// (ECDSA on P-384, and RSA of any size as RSASSA-PSS), all over SHA-384.
-/// `rsa_pkcs1_sha384` can only sign certificates under TLS 1.3, never a
-/// handshake; it is listed for a client that reads this list as the
-/// certificate signatures the server accepts.
-///
-/// A P-256 or Ed25519 key can produce none of these, so a certificate with
-/// such a key needs its algorithm named in the setting.
+/// Default `[proxy].tls_signature_algorithms` (SHA-384 CNSA set).
+/// `rsa_pkcs1_sha384` applies to certificate signatures only under TLS 1.3;
+/// P-256 and Ed25519 keys require overriding the setting.
 pub const SIGNATURE_ALGORITHMS: &str =
     "mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384";
 
-/// Restrict `tls` to the parameters above.  `signature_algorithms` is
-/// `[proxy].tls_signature_algorithms`; blank selects [`SIGNATURE_ALGORITHMS`].
-///
-/// Call it after anything else that sets a protocol version, cipher suite,
-/// group or signature algorithm on `tls`, since the last call wins.
+/// Apply listener TLS restrictions (blank `signature_algorithms` selects
+/// [`SIGNATURE_ALGORITHMS`]). Call last on `tls`.
 pub fn apply(tls: &mut SslContextBuilder, signature_algorithms: &str) -> anyhow::Result<()> {
     let failed = |what: &str, e| anyhow::anyhow!("cannot restrict the listener to {what}: {e}");
     tls.set_min_proto_version(Some(SslVersion::TLS1_3))
@@ -70,7 +46,6 @@ pub fn apply(tls: &mut SslContextBuilder, signature_algorithms: &str) -> anyhow:
         tls.set_sigalgs_list(SIGNATURE_ALGORITHMS)
             .map_err(|e| failed(SIGNATURE_ALGORITHMS, e))?;
     } else {
-        // OpenSSL says no more than that it failed, so its error adds nothing.
         tls.set_sigalgs_list(configured).map_err(|_| {
             anyhow::anyhow!(
                 "[proxy].tls_signature_algorithms {configured:?} is not a list of TLS \
@@ -84,19 +59,26 @@ pub fn apply(tls: &mut SslContextBuilder, signature_algorithms: &str) -> anyhow:
     Ok(())
 }
 
-/// The TLS signature scheme names [`check_key`] can reason about: for each one
-/// it knows which kind of key signs a TLS 1.3 handshake with it.  `rsa_pkcs1_*`
-/// is here because no key does; TLS 1.3 keeps it for the signatures inside
-/// certificates.
+/// TLS signature scheme names [`check_key`] evaluates (including TLS 1.2-only
+/// names such as `rsa_pkcs1_*`, `ecdsa_sha1`, `ecdsa_sha224`, and `dsa_*`).
 const KNOWN_SCHEMES: &[&str] = &[
+    "dsa_sha1",
+    "dsa_sha224",
+    "dsa_sha256",
+    "dsa_sha384",
+    "dsa_sha512",
     "ecdsa_secp256r1_sha256",
     "ecdsa_secp384r1_sha384",
     "ecdsa_secp521r1_sha512",
+    "ecdsa_sha1",
+    "ecdsa_sha224",
     "ed25519",
     "ed448",
     "mldsa44",
     "mldsa65",
     "mldsa87",
+    "rsa_pkcs1_sha1",
+    "rsa_pkcs1_sha224",
     "rsa_pkcs1_sha256",
     "rsa_pkcs1_sha384",
     "rsa_pkcs1_sha512",
@@ -108,51 +90,103 @@ const KNOWN_SCHEMES: &[&str] = &[
     "rsa_pss_rsae_sha512",
 ];
 
-/// Refuse a listener key that the signature algorithms in force cannot sign a
-/// handshake with.
+fn canonical_scheme(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "ml-dsa-87" => "mldsa87".to_owned(),
+        "ml-dsa-65" => "mldsa65".to_owned(),
+        "ml-dsa-44" => "mldsa44".to_owned(),
+        _ => lower,
+    }
+}
+
+/// Reject a listener key incompatible with the configured signature algorithms.
 ///
-/// OpenSSL accepts such a key and then fails every handshake, without saying
-/// why.  Left with no key it can sign a TLS 1.3 handshake with, it counts
-/// TLS 1.3 as unavailable on this TLS 1.3-only listener: the log says
-/// "unsupported protocol" and the client is sent a `protocol_version` alert.
-/// Nothing in that points at the key or at the setting, so the mismatch is
-/// caught here, when the proxy starts.
-///
-/// Against the default list the answer is always known.  Against a list from
-/// `[proxy].tls_signature_algorithms` it is known when every name in the list
-/// is one of [`KNOWN_SCHEMES`] and the key is of a kind listed below.  A list
-/// in OpenSSL's other notation (`ECDSA+SHA256`), or a key of another kind, is
-/// left for OpenSSL to judge.
+/// Without this check, OpenSSL starts up and then fails every handshake with a
+/// misleading `protocol_version` alert. Handles [`KNOWN_SCHEMES`], `ML-DSA-*`
+/// aliases, and OpenSSL's `?`-prefix ignore-unknown syntax; legacy `+` syntax
+/// is left to OpenSSL.
 pub fn check_key(key: &PKeyRef<Private>, signature_algorithms: &str) -> anyhow::Result<()> {
-    // The schemes this key can sign a TLS 1.3 handshake with, the one of the
-    // SHA-384 profile first.  TLS 1.3 ties an ECDSA key to the hash of its
-    // curve, and an RSA key to RSASSA-PSS.
-    let signs_with: Option<&[&str]> = match key.id() {
-        Id::RSA => Some(&["rsa_pss_rsae_sha384", "rsa_pss_rsae_sha256", "rsa_pss_rsae_sha512"]),
-        Id::RSA_PSS => Some(&["rsa_pss_pss_sha384", "rsa_pss_pss_sha256", "rsa_pss_pss_sha512"]),
+    // Preferred TLS 1.3 signing scheme first (SHA-384 when supported).
+    let signs_with: Option<Vec<&'static str>> = match key.id() {
+        Id::RSA => Some(vec![
+            "rsa_pss_rsae_sha384",
+            "rsa_pss_rsae_sha256",
+            "rsa_pss_rsae_sha512",
+        ]),
+        Id::RSA_PSS => {
+            let candidates = [
+                ("rsa_pss_pss_sha384", MessageDigest::sha384()),
+                ("rsa_pss_pss_sha256", MessageDigest::sha256()),
+                ("rsa_pss_pss_sha512", MessageDigest::sha512()),
+            ];
+            let supported: Vec<&'static str> = candidates
+                .into_iter()
+                .filter(|(_, md)| {
+                    Signer::new(*md, key)
+                        .and_then(|mut s| {
+                            s.set_rsa_padding(Padding::PKCS1_PSS)?;
+                            s.set_rsa_mgf1_md(*md)?;
+                            s.set_rsa_pss_saltlen(RsaPssSaltlen::DIGEST_LENGTH)?;
+                            s.sign_oneshot_to_vec(b"")
+                        })
+                        .is_ok()
+                })
+                .map(|(name, _)| name)
+                .collect();
+            if supported.is_empty() {
+                anyhow::bail!(
+                    "the RSA-PSS key in [proxy].tls_key cannot sign with any TLS 1.3 \
+                     rsa_pss_pss_* scheme (sha256, sha384, or sha512), so every handshake \
+                     would fail"
+                );
+            }
+            Some(supported)
+        }
         Id::EC => match key.ec_key().ok().and_then(|ec| ec.group().curve_name()) {
-            Some(Nid::SECP384R1) => Some(&["ecdsa_secp384r1_sha384"]),
-            Some(Nid::X9_62_PRIME256V1) => Some(&["ecdsa_secp256r1_sha256"]),
-            Some(Nid::SECP521R1) => Some(&["ecdsa_secp521r1_sha512"]),
+            Some(Nid::SECP384R1) => Some(vec!["ecdsa_secp384r1_sha384"]),
+            Some(Nid::X9_62_PRIME256V1) => Some(vec!["ecdsa_secp256r1_sha256"]),
+            Some(Nid::SECP521R1) => Some(vec!["ecdsa_secp521r1_sha512"]),
             _ => None,
         },
-        Id::ED25519 => Some(&["ed25519"]),
-        Id::ED448 => Some(&["ed448"]),
-        _ if key.is_a(KeyType::ML_DSA_87) => Some(&["mldsa87"]),
-        _ if key.is_a(KeyType::ML_DSA_65) => Some(&["mldsa65"]),
-        _ if key.is_a(KeyType::ML_DSA_44) => Some(&["mldsa44"]),
+        Id::ED25519 => Some(vec!["ed25519"]),
+        Id::ED448 => Some(vec!["ed448"]),
+        _ if key.is_a(KeyType::ML_DSA_87) => Some(vec!["mldsa87"]),
+        _ if key.is_a(KeyType::ML_DSA_65) => Some(vec!["mldsa65"]),
+        _ if key.is_a(KeyType::ML_DSA_44) => Some(vec!["mldsa44"]),
         _ => None,
     };
 
     let configured = signature_algorithms.trim();
     let list = if configured.is_empty() { SIGNATURE_ALGORITHMS } else { configured };
-    let names: Vec<String> = list.split(':').map(|name| name.trim().to_ascii_lowercase()).collect();
+    let mut names = Vec::new();
+    let mut all_known = true;
+    for raw in list.split(':') {
+        let trimmed = raw.trim();
+        if let Some(optional) = trimmed.strip_prefix('?') {
+            if optional.contains('+') {
+                all_known = false;
+                continue;
+            }
+            let name = canonical_scheme(optional);
+            if KNOWN_SCHEMES.contains(&name.as_str()) {
+                names.push(name);
+            }
+        } else {
+            let name = canonical_scheme(trimmed);
+            if KNOWN_SCHEMES.contains(&name.as_str()) {
+                names.push(name);
+            } else {
+                all_known = false;
+            }
+        }
+    }
     let covered = |schemes: &[&str]| {
         schemes.iter().any(|scheme| names.iter().any(|name| name == scheme))
     };
 
     if configured.is_empty() {
-        let needs = match signs_with {
+        let needs = match signs_with.as_deref() {
             Some(schemes) if covered(schemes) => return Ok(()),
             Some(schemes) => schemes[0],
             None if key.id() == Id::EC => "the algorithm for its curve",
@@ -166,10 +200,10 @@ pub fn check_key(key: &PKeyRef<Private>, signature_algorithms: &str) -> anyhow::
         )
     }
 
-    let Some(schemes) = signs_with else {
+    let Some(schemes) = signs_with.as_deref() else {
         return Ok(());
     };
-    if covered(schemes) || !names.iter().all(|name| KNOWN_SCHEMES.contains(&name.as_str())) {
+    if covered(schemes) || !all_known {
         return Ok(());
     }
     anyhow::bail!(
@@ -282,10 +316,7 @@ pub(crate) mod tests {
             stream.set_read_timeout(Some(TIMEOUT)).unwrap();
             stream.set_write_timeout(Some(TIMEOUT)).unwrap();
             let mut stream = acceptor.accept(stream).map_err(|e| e.to_string())?;
-            // One byte, so the client can tell an accepted handshake from one
-            // refused after its own side had finished (a TLS 1.3 server judges
-            // a client certificate only then).
-            let _ = stream.write_all(b"k");
+            let _ = stream.write_all(b"k"); // Forces wait for TLS 1.3 post-handshake cert check.
             let _ = stream.shutdown();
             Ok::<(), String>(())
         });
@@ -320,13 +351,7 @@ pub(crate) mod tests {
     fn a_client_with_either_ml_kem_1024_group_connects() {
         let key = test_support::rsa_key();
         let cert = certificate("proxy.test", &key, None);
-        // The hybrid alone is what DenBrowser offers a proxy (patch 027).  The
-        // two lists after it add groups the listener never selects: a
-        // classical one beside the hybrid, then a stock browser's whole list
-        // with the hybrid last, which costs a HelloRetryRequest and changes
-        // nothing else.  Each of these clients also offers TLS 1.2 and the
-        // other TLS 1.3 cipher suites, and still ends up on the profile: the
-        // listener is what enforces it, not what the client leaves out.
+        // Verify the listener enforces the profile even when clients offer other groups/versions.
         for groups in [
             "SecP384r1MLKEM1024",
             "SecP384r1MLKEM1024:secp384r1",
@@ -342,7 +367,6 @@ pub(crate) mod tests {
         let key = test_support::rsa_key();
         let cert = certificate("proxy.test", &key, None);
         for groups in [
-            // What Firefox and Chrome offer today, and CNSA 1.0's group.
             "X25519MLKEM768:X25519:secp256r1:secp384r1",
             "secp384r1",
             "X25519",
@@ -351,7 +375,6 @@ pub(crate) mod tests {
             let refused = connect(acceptor(&key, &cert, ""), client(groups));
             assert!(refused.is_err(), "{groups}: {refused:?}");
         }
-        // OpenSSL's own default list has no ML-KEM-1024 group either.
         let mut stock = SslConnector::builder(SslMethod::tls()).unwrap();
         stock.set_verify(SslVerifyMode::NONE);
         assert!(connect(acceptor(&key, &cert, ""), stock).is_err());
@@ -374,7 +397,6 @@ pub(crate) mod tests {
             assert!(refused.is_err(), "{suite}: {refused:?}");
         }
 
-        // The suite is the server's choice even when the client prefers another.
         let mut prefers_128 = client(GROUPS);
         prefers_128
             .set_ciphersuites("TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384")
@@ -384,13 +406,10 @@ pub(crate) mod tests {
 
     #[test]
     fn the_listener_certificate_needs_a_key_the_signature_algorithms_cover() {
-        // RSA is covered by `a_client_with_either_ml_kem_1024_group_connects`.
         let p384 = ec_key(Nid::SECP384R1);
         let cert = certificate("proxy.test", &p384, None);
         assert_eq!(connect(acceptor(&p384, &cert, ""), client(GROUPS)), cnsa());
 
-        // A P-256 key can only sign as ecdsa_secp256r1_sha256, which the
-        // default list leaves out: every handshake fails until it is named.
         let p256 = ec_key(Nid::X9_62_PRIME256V1);
         let cert = certificate("proxy.test", &p256, None);
         let refused = connect(acceptor(&p256, &cert, ""), client(GROUPS));
@@ -406,7 +425,6 @@ pub(crate) mod tests {
         let ca_key = test_support::rsa_key();
         let ca = certificate("User CA", &ca_key, None);
 
-        // What the browser does with a certificate: present it when asked.
         let attempt = |key: &PKey<Private>, signature_algorithms: &str| {
             let leaf = certificate("alice", key, Some((&ca, &ca_key)));
             let mut acceptor = acceptor(&server_key, &server_cert, signature_algorithms);
@@ -468,12 +486,9 @@ pub(crate) mod tests {
             let error = check_key(key, "").unwrap_err().to_string();
             assert!(error.contains("[proxy].tls_signature_algorithms"), "{error}");
             assert!(error.contains(&format!("includes {needs}")), "{error}");
-            // Naming algorithms is taking responsibility for them.
             check_key(key, needs).unwrap();
         }
 
-        // The check and OpenSSL agree on the case that matters most: the
-        // default list really does leave a P-256 listener unable to answer.
         let cert = certificate("proxy.test", &p256, None);
         assert!(connect(acceptor(&p256, &cert, ""), client(GROUPS)).is_err());
     }
@@ -485,8 +500,6 @@ pub(crate) mod tests {
         let p384 = ec_key(Nid::SECP384R1);
         let p521 = ec_key(Nid::SECP521R1);
 
-        // Key, configured list, and the algorithm the refusal should ask for;
-        // `None` where the list covers the key.
         let cases: [(&PKey<Private>, &str, Option<&str>); 9] = [
             (&p256, "rsa_pss_rsae_sha384", Some("ecdsa_secp256r1_sha256")),
             (&p256, "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384", Some("ecdsa_secp256r1_sha256")),
@@ -510,15 +523,13 @@ pub(crate) mod tests {
                 }
                 None => verdict.unwrap_or_else(|e| panic!("{list}: {e}")),
             }
-            // OpenSSL has the last word, and it agrees with every verdict:
-            // the handshake fails exactly where the check refuses.
+            // OpenSSL agrees with every verdict.
             let cert = certificate("proxy.test", key, None);
             let handshake = connect(acceptor(key, &cert, list), client(GROUPS));
             assert_eq!(handshake.is_ok(), wants.is_none(), "{list}: {handshake:?}");
         }
 
-        // A list the check cannot read is not judged.  This one is in
-        // OpenSSL's other notation and does cover the key.
+        // Legacy OpenSSL `+` syntax is left unjudged.
         let legacy = "ECDSA+SHA256:RSA-PSS+SHA384";
         check_key(&p256, legacy).unwrap();
         let cert = certificate("proxy.test", &p256, None);
@@ -531,6 +542,92 @@ pub(crate) mod tests {
         check_key(&ed25519, "rsa_pss_rsae_sha384:ed25519").unwrap();
         assert!(check_key(&mldsa87, "rsa_pss_rsae_sha384:ecdsa_secp384r1_sha384").is_err());
         check_key(&mldsa87, "MLDSA87").unwrap();
+        check_key(&mldsa87, "ML-DSA-87").unwrap();
+
+        // Leading '?' (ignore-unknown) and TLS 1.2-only schemes must not bypass check_key.
+        assert!(check_key(&p256, "?mldsa87:rsa_pss_rsae_sha384").is_err());
+        assert!(check_key(&p256, "?:rsa_pss_rsae_sha384").is_err());
+        assert!(check_key(&p256, "?future_alg:rsa_pss_rsae_sha384").is_err());
+        assert!(check_key(&p256, "? ecdsa_secp256r1_sha256").is_err());
+        let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        assert!(apply(&mut tls, "? ecdsa_secp256r1_sha256").is_err());
+        check_key(&p256, "?ECDSA+SHA256").unwrap();
+        assert!(check_key(&rsa, "rsa_pkcs1_sha1").is_err());
+        assert!(check_key(&rsa, "rsa_pkcs1_sha384:ecdsa_sha1").is_err());
+        assert!(check_key(&rsa, "ML-DSA-87").is_err());
+
+        // A SHA-256-restricted RSA-PSS key cannot satisfy the SHA-384 default list.
+        let mut pss_ctx = openssl::pkey_ctx::PkeyCtx::new_id(Id::RSA_PSS).unwrap();
+        pss_ctx.keygen_init().unwrap();
+        pss_ctx.set_rsa_keygen_bits(2048).unwrap();
+        unsafe {
+            use foreign_types::{ForeignType, ForeignTypeRef};
+            let md = openssl::md::Md::sha256().as_ptr() as *mut std::ffi::c_void;
+            assert!(
+                openssl_sys::EVP_PKEY_CTX_ctrl(
+                    pss_ctx.as_ptr(),
+                    openssl_sys::EVP_PKEY_RSA_PSS,
+                    openssl_sys::EVP_PKEY_OP_KEYGEN,
+                    openssl_sys::EVP_PKEY_CTRL_MD,
+                    0,
+                    md,
+                ) > 0
+            );
+            assert!(
+                openssl_sys::EVP_PKEY_CTX_ctrl(
+                    pss_ctx.as_ptr(),
+                    openssl_sys::EVP_PKEY_RSA_PSS,
+                    openssl_sys::EVP_PKEY_OP_KEYGEN,
+                    openssl_sys::EVP_PKEY_CTRL_RSA_MGF1_MD,
+                    0,
+                    md,
+                ) > 0
+            );
+        }
+        let pss_sha256 = pss_ctx.keygen().unwrap();
+        let err = check_key(&pss_sha256, "").unwrap_err().to_string();
+        assert!(err.contains("rsa_pss_pss_sha256"), "{err}");
+        check_key(&pss_sha256, "rsa_pss_pss_sha256").unwrap();
+
+        // An RSA-PSS key whose MGF1 digest mismatches its signing digest cannot
+        // satisfy any TLS 1.3 rsa_pss_pss_* scheme.
+        let mut mismatch_ctx = openssl::pkey_ctx::PkeyCtx::new_id(Id::RSA_PSS).unwrap();
+        mismatch_ctx.keygen_init().unwrap();
+        mismatch_ctx.set_rsa_keygen_bits(2048).unwrap();
+        unsafe {
+            use foreign_types::{ForeignType, ForeignTypeRef};
+            let md256 = openssl::md::Md::sha256().as_ptr() as *mut std::ffi::c_void;
+            let md384 = openssl::md::Md::sha384().as_ptr() as *mut std::ffi::c_void;
+            assert!(
+                openssl_sys::EVP_PKEY_CTX_ctrl(
+                    mismatch_ctx.as_ptr(),
+                    openssl_sys::EVP_PKEY_RSA_PSS,
+                    openssl_sys::EVP_PKEY_OP_KEYGEN,
+                    openssl_sys::EVP_PKEY_CTRL_MD,
+                    0,
+                    md256,
+                ) > 0
+            );
+            assert!(
+                openssl_sys::EVP_PKEY_CTX_ctrl(
+                    mismatch_ctx.as_ptr(),
+                    openssl_sys::EVP_PKEY_RSA_PSS,
+                    openssl_sys::EVP_PKEY_OP_KEYGEN,
+                    openssl_sys::EVP_PKEY_CTRL_RSA_MGF1_MD,
+                    0,
+                    md384,
+                ) > 0
+            );
+        }
+        let pss_mismatch = mismatch_ctx.keygen().unwrap();
+        assert!(check_key(&pss_mismatch, "").is_err());
+        assert!(
+            check_key(
+                &pss_mismatch,
+                "rsa_pss_pss_sha256:rsa_pss_pss_sha384:rsa_pss_pss_sha512"
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -539,5 +636,67 @@ pub(crate) mod tests {
         assert!(!tls.options().contains(SslOptions::NO_TICKET));
         apply(&mut tls, "").unwrap();
         assert!(tls.options().contains(SslOptions::NO_TICKET));
+
+        // End-to-end TLS 1.3 stateful resumption with mTLS enabled.
+        let server_key = test_support::rsa_key();
+        let server_cert = certificate("proxy.test", &server_key, None);
+        let ca_key = test_support::rsa_key();
+        let ca = certificate("User CA", &ca_key, None);
+        let leaf_key = test_support::rsa_key();
+        let leaf = certificate("alice", &leaf_key, Some((&ca, &ca_key)));
+
+        let mut acc = acceptor(&server_key, &server_cert, "");
+        acc.cert_store_mut().add_cert(ca.clone()).unwrap();
+        acc.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+        acc.set_session_id_context(b"denbrowser-proxy").unwrap();
+        let acc = acc.build();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+                stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+                let mut stream = acc.accept(stream).unwrap();
+                let _ = stream.write_all(b"k");
+                let _ = stream.shutdown();
+            }
+        });
+
+        let mut connector = client(GROUPS);
+        connector.set_certificate(&leaf).unwrap();
+        connector.set_private_key(&leaf_key).unwrap();
+        let (session_tx, session_rx) = std::sync::mpsc::channel();
+        connector.set_new_session_callback(move |_, sess| {
+            let _ = session_tx.send(sess.to_der().unwrap());
+        });
+        connector.set_session_cache_mode(openssl::ssl::SslSessionCacheMode::CLIENT);
+        let connector = connector.build();
+
+        // First connection establishes and caches a stateful session.
+        let s1 = TcpStream::connect(address).unwrap();
+        s1.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut c1 = connector.configure().unwrap();
+        c1.set_verify_hostname(false);
+        let mut tls1 = c1.connect("proxy.test", s1).unwrap();
+        let mut buf = [0u8; 1];
+        tls1.read_exact(&mut buf).unwrap();
+        let saved_der = session_rx.recv_timeout(TIMEOUT).unwrap();
+        assert!(!tls1.ssl().session_reused());
+
+        // Second connection resumes that stateful session.
+        let s2 = TcpStream::connect(address).unwrap();
+        s2.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let mut c2 = connector.configure().unwrap();
+        c2.set_verify_hostname(false);
+        let saved = openssl::ssl::SslSession::from_der(&saved_der).unwrap();
+        unsafe {
+            c2.set_session(&saved).unwrap();
+        }
+        let mut tls2 = c2.connect("proxy.test", s2).unwrap();
+        tls2.read_exact(&mut buf).unwrap();
+        assert!(tls2.ssl().session_reused(), "expected TLS 1.3 session resumption");
+        server.join().unwrap();
     }
 }

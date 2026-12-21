@@ -57,6 +57,16 @@ struct Rule {
 /// The assembled rate limiter.  Built once at startup from config and shared
 /// (immutably) across all worker threads — the interior counters are
 /// thread-safe.
+fn normalize_pattern(pattern: &str) -> String {
+    match pattern.find('/') {
+        Some(slash) => {
+            let host = pattern[..slash].trim_end_matches('.').to_ascii_lowercase();
+            format!("{host}{}", &pattern[slash..])
+        }
+        None => pattern.trim_end_matches('.').to_ascii_lowercase(),
+    }
+}
+
 pub struct RateLimiter {
     universal: Option<Limit>,
     rules: Vec<Rule>,
@@ -91,7 +101,8 @@ impl RateLimiter {
                     r.max_requests
                 );
             }
-            let matcher = Glob::new(&r.pattern)
+            let normalized = normalize_pattern(&r.pattern);
+            let matcher = Glob::new(&normalized)
                 .map_err(|e| anyhow::anyhow!("invalid rate-limit pattern {:?}: {e}", r.pattern))?
                 .compile_matcher();
             rules.push(Rule {
@@ -255,5 +266,24 @@ mod tests {
         assert!(rl.admit(&ip(), "example.com/secrets/a"));
         assert!(rl.admit(&ip(), "example.com/secrets/b"));
         assert!(!rl.admit(&ip(), "example.com/secrets/c"));
+    }
+
+    #[test]
+    fn rule_host_prefix_is_normalized_while_path_stays_case_sensitive() {
+        let cfg = RateLimitConfig {
+            enabled: true,
+            window_secs: 0,
+            max_requests: 0,
+            rules: vec![RuleConfig {
+                pattern: "Example.COM./Secrets/*".into(),
+                window_secs: 3600,
+                max_requests: 1,
+            }],
+        };
+        let rl = RateLimiter::from_config(&cfg).unwrap().unwrap();
+        assert!(rl.admit(&ip(), "example.com/Secrets/a"));
+        assert!(!rl.admit(&ip(), "example.com/Secrets/b"));
+        // Different path case does not match the rule.
+        assert!(rl.admit(&ip(), "example.com/secrets/a"));
     }
 }

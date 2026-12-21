@@ -11,7 +11,7 @@ use pingora_core::tls::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::Result;
 use pingora_http::RequestHeader;
-use openssl::sha::Sha384;
+use openssl::hash::{Hasher, MessageDigest};
 use pingora_proxy::{http_proxy_service, ProxyHttp, Session};
 use tracing::{error, info, warn};
 
@@ -69,9 +69,7 @@ const NONCE_HEADER: &str = "x-denbrowser-nonce";
 const TOKEN_HEADER: &str = "x-denbrowser-token";
 const ATTESTATION_HEADERS: [&str; 3] = [TS_HEADER, NONCE_HEADER, TOKEN_HEADER];
 
-/// The error a request ends with when the upstream's TLS falls short of
-/// `[proxy].upstream_tls_profile`.  Its name is what the audit record shows:
-/// `upstream error: UpstreamTlsProfile`.
+/// Audit error type emitted as `upstream error: UpstreamTlsProfile`.
 const UPSTREAM_TLS_PROFILE_ERROR: pingora_core::ErrorType =
     pingora_core::ErrorType::Custom("UpstreamTlsProfile");
 
@@ -118,9 +116,21 @@ impl DenBrowserProxy {
         bypass: Option<BypassPolicy>,
         machine: Option<MachineIdentity>,
     ) -> anyhow::Result<Self> {
-        let (host, port_str) = upstream
+        let (raw_host, port_str) = upstream
             .rsplit_once(':')
             .ok_or_else(|| anyhow::anyhow!("upstream must be host:port, got {upstream:?}"))?;
+        let host = if let Some(inner) = raw_host.strip_prefix('[') {
+            inner
+                .strip_suffix(']')
+                .ok_or_else(|| anyhow::anyhow!("unmatched '[' in upstream host {upstream:?}"))?
+        } else if raw_host.contains('[') || raw_host.contains(']') {
+            anyhow::bail!("malformed brackets in upstream host {upstream:?}");
+        } else {
+            raw_host
+        };
+        if host.is_empty() {
+            anyhow::bail!("upstream host is empty in {upstream:?}");
+        }
         let port: u16 = port_str.parse()?;
         Ok(Self {
             verifier: Arc::new(verifier),
@@ -145,7 +155,8 @@ impl ProxyHttp for DenBrowserProxy {
         RequestAudit::new(self.machine.is_some())
     }
 
-    /// The single upstream, over TLS with HTTP/2 preferred.
+    /// The single upstream, over TLS with HTTP/1.1 under `cnsa2`/`cnsa1`
+    /// (HTTP/2 preferred under `legacy`).
     ///
     /// Beyond the protocol preference and what `UpstreamTls::apply` installs
     /// (the upstream trust settings, the key-establishment groups of the TLS
@@ -175,12 +186,39 @@ impl ProxyHttp for DenBrowserProxy {
         _session: &mut Session,
         _ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
-        let mut peer = HttpPeer::new(
-            (self.upstream_host.as_str(), self.upstream_port),
-            true,
-            self.upstream_host.clone(),
-        );
-        peer.options.set_http_version(2, 1);
+        let addr = tokio::net::lookup_host((self.upstream_host.as_str(), self.upstream_port))
+            .await
+            .map_err(|e| {
+                pingora_core::Error::because(
+                    pingora_core::ErrorType::ConnectNoRoute,
+                    format!(
+                        "upstream DNS lookup failed for {}:{}",
+                        self.upstream_host, self.upstream_port
+                    ),
+                    e,
+                )
+                .into_up()
+            })?
+            .next()
+            .ok_or_else(|| {
+                pingora_core::Error::explain(
+                    pingora_core::ErrorType::ConnectNoRoute,
+                    format!(
+                        "upstream DNS returned no addresses for {}:{}",
+                        self.upstream_host, self.upstream_port
+                    ),
+                )
+                .into_up()
+            })?;
+        let mut peer = HttpPeer::new(addr, true, self.upstream_host.clone());
+        // Pingora 0.9.1 unconditionally returns rejected H2 sessions to idle_pool
+        // on connected_to_upstream errors; H1 drops them immediately via RAII.
+        if self.upstream_tls.profile() == config::UpstreamTlsProfile::Legacy {
+            peer.options.set_http_version(2, 1);
+        } else {
+            peer.options.set_http_version(1, 1);
+        }
+        peer.options.idle_timeout = Some(Duration::from_secs(60));
         self.upstream_tls.apply(&mut peer);
         Ok(Box::new(peer))
     }
@@ -250,7 +288,12 @@ impl ProxyHttp for DenBrowserProxy {
                     .path_and_query()
                     .map(|p| p.as_str())
                     .unwrap_or("/");
-                format!("{}{path}", host.as_deref().unwrap_or_default())
+                let rl_host = host
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase();
+                format!("{rl_host}{path}")
             };
             if !limiter.admit(&ip, &target) {
                 ctx.reject(Reason::RateLimited, "request rate limit exceeded");
@@ -398,7 +441,15 @@ impl ProxyHttp for DenBrowserProxy {
         // the downstream stream, and pingora replays the retry buffer to the
         // upstream once we return `Ok(false)`.
         session.enable_retry_buffering();
-        let mut hasher = Sha384::new();
+        let mut hasher = match Hasher::new(MessageDigest::sha384()) {
+            Ok(h) => h,
+            Err(e) => {
+                error!("failed to initialize SHA-384 hasher: {e}");
+                ctx.reject(Reason::InternalError, "failed to initialize body hasher");
+                let _ = session.respond_error(500).await;
+                return Ok(true);
+            }
+        };
         let mut total = 0usize;
         loop {
             match session.read_request_body().await {
@@ -415,7 +466,12 @@ impl ProxyHttp for DenBrowserProxy {
                         let _ = session.respond_error(413).await;
                         return Ok(true);
                     }
-                    hasher.update(&chunk);
+                    if let Err(e) = hasher.update(&chunk) {
+                        error!("failed to update SHA-384 hasher: {e}");
+                        ctx.reject(Reason::InternalError, "failed to hash request body");
+                        let _ = session.respond_error(500).await;
+                        return Ok(true);
+                    }
                 }
                 Ok(None) => break,
                 Err(e) => {
@@ -430,7 +486,24 @@ impl ProxyHttp for DenBrowserProxy {
             }
         }
 
-        let actual = hasher.finish();
+        let digest = match hasher.finish() {
+            Ok(d) => d,
+            Err(e) => {
+                error!("failed to finalize SHA-384 hasher: {e}");
+                ctx.reject(Reason::InternalError, "failed to finalize body hash");
+                let _ = session.respond_error(500).await;
+                return Ok(true);
+            }
+        };
+        let actual: [u8; attest::BODY_HASH_LEN] = match digest.as_ref().try_into() {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                error!("unexpected SHA-384 digest length: {}", digest.len());
+                ctx.reject(Reason::InternalError, "unexpected body hash length");
+                let _ = session.respond_error(500).await;
+                return Ok(true);
+            }
+        };
         if let Err(e) = self.verifier.verify_body_and_commit(&p1, &actual) {
             ctx.reject(e.reason(), e.to_string());
             let _ = session.respond_error(403).await;
@@ -443,14 +516,8 @@ impl ProxyHttp for DenBrowserProxy {
         Ok(false)
     }
 
-    /// Hold the upstream connection to `[proxy].upstream_tls_profile`.
-    ///
-    /// pingora calls this once the connection is up, new or taken from the
-    /// pool, and before it writes any part of the request; an error here
-    /// drops the connection and answers the client 502.  The profile's groups
-    /// were already the only ones offered (`UpstreamTls::apply`), so what is
-    /// left to check is the protocol version and cipher suite the upstream
-    /// chose from pingora's fixed offer — see `upstream_tls`.
+    /// Enforce `[proxy].upstream_tls_profile` before any request bytes are
+    /// sent (new or pooled connections); errors drop the connection and return 502.
     async fn connected_to_upstream(
         &self,
         _session: &mut Session,
@@ -463,8 +530,7 @@ impl ProxyHttp for DenBrowserProxy {
     ) -> Result<()> {
         let tls = digest.and_then(|d| d.ssl_digest.as_deref());
         self.upstream_tls.check(tls).map_err(|why| {
-            // Logged here because the audit record carries only the error
-            // type, and the operator needs to know what the upstream offered.
+            // Log the negotiated parameters since the audit record only keeps the error type.
             warn!("{why} — the request was not sent");
             pingora_core::Error::explain(UPSTREAM_TLS_PROFILE_ERROR, why).into_up()
         })
@@ -542,6 +608,17 @@ fn header_str(headers: &http::HeaderMap, name: &str) -> Option<String> {
 fn request_host(req: &RequestHeader) -> Option<String> {
     let authority = header_str(&req.headers, "host")
         .or_else(|| req.uri.authority().map(|a| a.as_str().to_owned()))?;
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let rest = &authority[end + 1..];
+        if !rest.is_empty() && !rest.starts_with(':') {
+            return None;
+        }
+        return Some(authority[..=end].to_owned());
+    }
+    if authority.contains('[') || authority.contains(']') {
+        return None;
+    }
     Some(authority.split(':').next().unwrap_or(&authority).to_owned())
 }
 
@@ -599,7 +676,7 @@ fn main() {
     // because it carries the attestation private key path, and because it also
     // carries the logging settings: this one failure genuinely predates the
     // logger, so it reports itself on stderr rather than through `fatal`.
-    let config = Config::load(&args.config).unwrap_or_else(|e| {
+    let mut config = Config::load(&args.config).unwrap_or_else(|e| {
         eprintln!("fatal: {e}");
         std::process::exit(1);
     });
@@ -628,6 +705,7 @@ fn main() {
     // here (see `tls_key`).  It is loaded this early because it is also the key
     // of the client certificate `upstream_present_tls_cert` presents upstream.
     let listener_key = tls_key::load(&config.proxy).unwrap_or_else(|e| fatal(e));
+    config.proxy.tls_key_passphrase = config::Secret::default();
 
     let upstream_tls =
         UpstreamTls::from_config(&config.proxy, &listener_key, args.insecure_upstream)
@@ -644,8 +722,7 @@ fn main() {
             config.proxy.tls_cert
         );
     }
-    // Said at every start when it is not the default, like the two warnings
-    // below: each step down gives up part of what protects the upstream leg.
+    // Warn on every start for non-default profiles.
     match upstream_tls.profile() {
         config::UpstreamTlsProfile::Cnsa2 => {
             info!("upstream TLS profile cnsa2 — TLS 1.3, AES-256-GCM, ML-KEM-1024")
@@ -787,25 +864,17 @@ fn main() {
     // so a local sniffer on this machine sees ciphertext and a captured
     // attestation token cannot be replayed from outside this TLS channel.
     //
-    // The listener offers HTTP/2 with HTTP/1.1 as the fallback (ALPN
-    // "h2, http/1.1"), the mirror image of `upstream_peer`'s
-    // `set_http_version(2, 1)`.  The two legs negotiate independently and
-    // pingora translates between them, so a browser on HTTP/2 can be fronted
-    // for an HTTP/1.1-only upstream and vice versa.  Everything `request_filter`
-    // checks is protocol-agnostic apart from where the host lives (see
-    // `request_host`); the 64 KiB retry buffer that caps bound bodies exists
-    // for both protocols.  One visible difference: an error response over
-    // HTTP/2 resets only that stream, where over HTTP/1.1 it closes the
+    // The listener offers HTTP/2 with HTTP/1.1 fallback (ALPN "h2, http/1.1").
+    // The two legs negotiate independently and pingora translates between them.
+    // Everything `request_filter` checks is protocol-agnostic apart from where
+    // the host lives (`request_host`); the 64 KiB retry buffer applies to both.
+    // Over HTTP/2 an error resets only its stream; over HTTP/1.1 it closes the
     // connection.
     //
     // The key was read and, when encrypted, decrypted above (see `tls_key`); it
     // is installed as a key rather than a path because OpenSSL's path-based
     // loader has no way to be given a passphrase.
-    // Both arms start from the Mozilla-intermediate acceptor that
-    // `TlsSettings::intermediate` builds, without its path-based key loading;
-    // mTLS adds the callback that records the verified client identity.  The
-    // preset's protocol versions, cipher suites and groups do not survive:
-    // `listener_tls::apply` below replaces them with the CNSA 2.0 set.
+    // `listener_tls::apply` below replaces the preset's versions, ciphers, and groups.
     let mut tls = match &mtls {
         Some(m) => TlsSettings::with_callbacks(m.tls_callbacks())
             .unwrap_or_else(|e| fatal(format!("TLS callback setup failed: {e}"))),
@@ -850,32 +919,22 @@ fn main() {
         }
         tls.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
     }
-    // The CNSA 2.0 parameters: TLS 1.3, AES-256-GCM, ML-KEM-1024, SHA-384
-    // handshake signatures, and no session tickets.  Last among the calls that
-    // touch them, so nothing above or in pingora's preset is left in force.
+    // Apply CNSA 2.0 listener TLS last so nothing above overrides it.
     listener_tls::apply(&mut tls, &config.proxy.tls_signature_algorithms)
         .unwrap_or_else(|e| fatal(e));
     listener_tls::check_key(&listener_key, &config.proxy.tls_signature_algorithms)
         .unwrap_or_else(|e| fatal(e));
-    // TLS session resumption.  OpenSSL resumes a session on a context that
-    // verifies client certificates only if the application has set a
-    // session-ID context: the tag stored in every session that stops a session
-    // established under one verification policy from being resumed under
-    // another.  Without it, every resumption attempt by a client that cached a
-    // session (Firefox does) fails the handshake with "session id context
-    // uninitialized" and costs a second, full handshake plus an error line
-    // here.  Set unconditionally so the behaviour does not depend on whether
-    // mTLS is on.
-    //
-    // What resumption means for mTLS: a resumed handshake does not re-verify
-    // the client certificate.  `mtls::Recorder` still runs and records the
-    // identity from the certificate stored in the session, which was verified
-    // at the full handshake.  Sessions are kept in this process's memory (see
-    // `listener_tls` for why there are no tickets) for OpenSSL's default
-    // 7200 s, at most OpenSSL's default of 20 000 of them; there is no 0-RTT
-    // early data, and a restart clears every session.  The proxy performs no
-    // revocation checking, so nothing checked at a full handshake goes
-    // unchecked on a resumed one, except expiry inside that window.
+    if !config.proxy.tls_signature_algorithms.trim().is_empty() {
+        warn!(
+            "listener signature algorithms overridden ([proxy].tls_signature_algorithms = {:?})",
+            config.proxy.tls_signature_algorithms.trim()
+        );
+    }
+    // Required for OpenSSL session resumption when verifying client certs (set
+    // unconditionally). Sessions are stateful in-memory (no tickets or 0-RTT;
+    // OpenSSL defaults: 7200 s / 20 480 entries) and cleared on restart. A
+    // resumed handshake reuses the client cert verified during the full
+    // handshake without re-checking expiry inside that window.
     tls.set_session_id_context(b"denbrowser-proxy")
         .unwrap_or_else(|e| fatal(format!("TLS session-ID context setup failed: {e}")));
     tls.enable_h2();
@@ -891,6 +950,7 @@ fn main() {
         info!("listening health HTTP on {} ({})", ep.listen(), ep.path());
         server.add_service(ep.into_service());
     }
+    drop(config);
     server.run_forever();
 }
 
@@ -1106,6 +1166,15 @@ mod tests {
         // The path binding is unaffected by where the host came from.
         assert_eq!(req.uri.path_and_query().unwrap().as_str(), "/p?q=1");
 
+        // IPv6 literals keep their brackets and drop any trailing port.
+        let mut req = RequestHeader::build("GET", b"/", None).unwrap();
+        req.insert_header("Host", "[::1]:8081").unwrap();
+        assert_eq!(request_host(&req).as_deref(), Some("[::1]"));
+        req.insert_header("Host", "[::1]").unwrap();
+        assert_eq!(request_host(&req).as_deref(), Some("[::1]"));
+        req.insert_header("Host", "[::1").unwrap();
+        assert_eq!(request_host(&req), None);
+
         // Neither: nothing to bind, so attestation fails closed.
         let req = RequestHeader::build("GET", b"/", None).unwrap();
         assert_eq!(request_host(&req), None);
@@ -1237,5 +1306,137 @@ mod tests {
         assert!(response.starts_with("http/1.1 403 "), "{response}");
         assert!(response.contains("connection: close"), "{response}");
         assert!(response.contains("content-length: 0"), "{response}");
+    }
+
+    #[test]
+    fn upstream_tls_profile_error_classifies_as_upstream_error() {
+        let err = pingora_core::Error::explain(UPSTREAM_TLS_PROFILE_ERROR, "bad cipher").into_up();
+        let (reason, message) = audit::classify_proxy_error(&err);
+        assert_eq!(reason, Reason::UpstreamError);
+        assert_eq!(message, "upstream error: UpstreamTlsProfile");
+    }
+
+    #[tokio::test]
+    async fn upstream_peer_uses_h1_for_enforced_profiles_and_h2_for_legacy() {
+        let key = test_support::any_key();
+        for (profile, expect_max) in [
+            (config::UpstreamTlsProfile::Cnsa2, 1u8),
+            (config::UpstreamTlsProfile::Cnsa1, 1u8),
+            (config::UpstreamTlsProfile::Legacy, 2u8),
+        ] {
+            let cfg = config::ProxyConfig {
+                upstream_tls_profile: profile.name().to_owned(),
+                ..config::ProxyConfig::default()
+            };
+            let tls = UpstreamTls::from_config(&cfg, &key, false).unwrap();
+            let verifier = Verifier::from_pem(&attest_key().0).unwrap();
+            let proxy =
+                DenBrowserProxy::new(verifier, "127.0.0.1:443", tls, None, None, None).unwrap();
+            let (mut session, _) = h1_session("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+            let mut ctx = RequestAudit::new(false);
+            let peer = proxy.upstream_peer(&mut session, &mut ctx).await.unwrap();
+            assert_eq!(peer.options.alpn.get_max_http_version(), expect_max, "{profile:?}");
+        }
+    }
+
+    async fn h1_session_with_ip(request: &str, ip: &str) -> Session {
+        let (mut session, _) = h1_session(request).await;
+        #[cfg(unix)]
+        let sock_digest = pingora_core::protocols::SocketDigest::from_raw_fd(0);
+        #[cfg(windows)]
+        let sock_digest = pingora_core::protocols::SocketDigest::from_raw_socket(0);
+        let addr: std::net::SocketAddr = ip.parse().unwrap();
+        let _ = sock_digest
+            .peer_addr
+            .set(Some(pingora_core::protocols::l4::socket::SocketAddr::Inet(addr)));
+        session.digest_mut().unwrap().socket_digest = Some(Arc::new(sock_digest));
+        session
+    }
+
+    #[tokio::test]
+    async fn rate_limit_normalizes_host_case_and_trailing_dot() {
+        let rl = RateLimiter::from_config(&config::RateLimitConfig {
+            enabled: true,
+            window_secs: 0,
+            max_requests: 0,
+            rules: vec![config::RuleConfig {
+                pattern: "app.example.com/expensive/*".into(),
+                window_secs: 3600,
+                max_requests: 1,
+            }],
+        })
+        .unwrap();
+        let verifier = Verifier::from_pem(&attest_key().0).unwrap();
+        let proxy = DenBrowserProxy::new(
+            verifier,
+            "127.0.0.1:443",
+            default_upstream_tls(),
+            rl,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let mut s1 = h1_session_with_ip(
+            "GET /expensive/a HTTP/1.1\r\nHost: app.example.com\r\n\r\n",
+            "192.0.2.10:12345",
+        )
+        .await;
+        let mut c1 = RequestAudit::new(false);
+        assert!(proxy.request_filter(&mut s1, &mut c1).await.unwrap());
+        assert_eq!(c1.test_record(&audit::Connection {
+            proxy: None,
+            client: None,
+            tls_client_subject: None,
+            status_code: Some(403),
+            request_body_bytes: 0,
+            response_body_bytes: 0,
+        }).event.reason, Some(Reason::NoAttestationHeaders));
+
+        for host in ["APP.EXAMPLE.COM", "app.example.com."] {
+            let req = format!("GET /expensive/b HTTP/1.1\r\nHost: {host}\r\n\r\n");
+            let mut s = h1_session_with_ip(&req, "192.0.2.10:12345").await;
+            let mut c = RequestAudit::new(false);
+            assert!(proxy.request_filter(&mut s, &mut c).await.unwrap());
+            assert_eq!(
+                c.test_record(&audit::Connection {
+                    proxy: None,
+                    client: None,
+                    tls_client_subject: None,
+                    status_code: Some(429),
+                    request_body_bytes: 0,
+                    response_body_bytes: 0,
+                })
+                .event
+                .reason,
+                Some(Reason::RateLimited),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv6_upstream_brackets_are_parsed_and_malformed_brackets_rejected() {
+        let verifier = Verifier::from_pem(&attest_key().0).unwrap();
+        let p = DenBrowserProxy::new(
+            verifier,
+            "[::1]:8443",
+            default_upstream_tls(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(p.upstream_host, "::1");
+        assert_eq!(p.upstream_port, 8443);
+
+        for bad in ["[::1:8443", "::1]:8443", "[]:8443"] {
+            let verifier = Verifier::from_pem(&attest_key().0).unwrap();
+            assert!(
+                DenBrowserProxy::new(verifier, bad, default_upstream_tls(), None, None, None)
+                    .is_err(),
+                "{bad}"
+            );
+        }
     }
 }

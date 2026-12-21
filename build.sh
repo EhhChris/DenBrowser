@@ -219,10 +219,8 @@ def die(msg):
     print(f'ERROR: {msg}', file=sys.stderr)
     sys.exit(1)
 
-# DER of a SubjectPublicKeyInfo for ML-KEM-1024 (FIPS 203) up to the key bytes:
-#   SEQUENCE (1586) { SEQUENCE { OID 2.16.840.1.101.3.4.4.3 }, BIT STRING (1569)
-# followed by the 1568-byte encapsulation key.  The browser accepts no other
-# key type (see EnsureProxyKeysLoaded in DenBrowserAttest.cpp).
+# ML-KEM-1024 (FIPS 203) SPKI DER prefix (OID 2.16.840.1.101.3.4.4.3) + 1568-byte
+# key; matches EnsureProxyKeysLoadedLocked in DenBrowserAttest.cpp.
 MLKEM1024_SPKI_PREFIX = bytes.fromhex(
     '30820632300b060960864801650304040303820621' '00')
 MLKEM1024_SPKI_LEN = len(MLKEM1024_SPKI_PREFIX) + 1568
@@ -236,7 +234,36 @@ proxies = config.get('proxies', [])
 if not isinstance(proxies, list):
     die('site-config.json: "proxies" must be an array')
 
+def reset_proxy_table(src_path):
+    if not os.path.isfile(src_path):
+        return
+    with open(src_path, encoding='utf-8') as f:
+        content = f.read()
+    if '"denbrowser-attest:v3\\n"' not in content:
+        die(f'{src_path} does not implement the v3 attestation token.\n'
+            '       Run the build without --skip-patches so the current patches are applied.')
+    if 'VerifyProxyPin' in content and 'SEC_OID_SHA384' not in content:
+        die(f'{src_path} does not implement SHA-384 TLS pinning (patch 012).\n'
+            '       Run the build without --skip-patches so the current patches are applied.')
+    empty = (
+        '// ── DEN: PROXY_TABLE ──\n'
+        'static const DenProxyEntry kDenProxies[] = {\n'
+        '  {nullptr, nullptr, nullptr, 0, nullptr},\n'
+        '};\n'
+        '// ── DEN END: PROXY_TABLE ──'
+    )
+    pattern = re.compile(r'// ── DEN: PROXY_TABLE ──.*?// ── DEN END: PROXY_TABLE ──',
+                         re.DOTALL)
+    new_content, n = pattern.subn(lambda _: empty, content)
+    if n != 1:
+        die(f'PROXY_TABLE sentinels not found in {src_path} '
+            f'(expected exactly 1, found {n})')
+    with open(src_path, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(new_content)
+    print('[build] Reset proxy table to empty in DenBrowserAttest.cpp')
+
 if not proxies:
+    reset_proxy_table(src_path)
     print('[build] No "proxies" in site-config.json — request attestation and '
           'proxy TLS pinning are DISABLED for this build.')
     legacy = os.path.join(root_dir, 'build', 'proxy-public.der')
@@ -282,9 +309,19 @@ def spki_sha384_from_cert(cert_path, name):
     except subprocess.CalledProcessError as exc:
         die(f'proxy "{name}": openssl could not read {cert_path}: '
             f'{exc.stderr.strip()}')
-    # The body of a "BEGIN PUBLIC KEY" PEM *is* the DER SubjectPublicKeyInfo.
-    body = ''.join(l for l in pem.splitlines() if not l.startswith('-----'))
-    return hashlib.sha384(base64.b64decode(body)).digest()
+    # Strictly extract the BEGIN/END PUBLIC KEY block and verify DER SEQUENCE.
+    match = re.search(
+        r'-----BEGIN PUBLIC KEY-----\s*(.*?)\s*-----END PUBLIC KEY-----',
+        pem, re.DOTALL)
+    if not match:
+        die(f'proxy "{name}": openssl returned no PUBLIC KEY block for {cert_path}')
+    try:
+        der = base64.b64decode(re.sub(r'\s+', '', match.group(1)), validate=True)
+    except Exception as exc:
+        die(f'proxy "{name}": invalid SPKI base64 for {cert_path}: {exc}')
+    if not der or der[0] != 0x30:
+        die(f'proxy "{name}": extracted SPKI from {cert_path} is not valid DER')
+    return hashlib.sha384(der).digest()
 
 def spki_sha384_from_literal(value, name):
     """Accept the pin as 96 hex chars (with optional colons) or base64."""
@@ -295,10 +332,8 @@ def spki_sha384_from_literal(value, name):
                 f'sha384 as {2 * PIN_LEN} hex characters or base64, got '
                 f'{value!r}')
     if re.fullmatch(r'[0-9a-fA-F]+', stripped):
-        # Hex.  This has to be decided before trying base64: 64 hex characters
-        # (a SHA-256 pin carried over from an older config) are also valid
-        # base64 for 48 bytes, and would otherwise be accepted as a pin that
-        # can never match.  A real base64 digest is not all hex digits.
+        # Check hex before base64: 64 hex chars (an old SHA-256 pin) also
+        # base64-decode to 48 bytes.
         if len(stripped) == 64:
             die(f'{expected}.\n       That is a SHA-256 value; recompute the '
                 f'pin with scripts/gen-proxy-tls.sh.')
@@ -383,13 +418,21 @@ for raw_entry in proxies:
             f'       Replace it with "tls_spki_sha384" (scripts/gen-proxy-tls.sh '
             f'prints the value), or name the\n'
             f'       certificate in "tls_cert" and let the build compute it.')
-    if raw_entry.get('tls_cert') and raw_entry.get('tls_spki_sha384'):
+    has_tls_cert = 'tls_cert' in raw_entry
+    has_tls_pin = 'tls_spki_sha384' in raw_entry
+    if has_tls_cert and has_tls_pin:
         die(f'proxy "{name}": set only one of "tls_cert" / "tls_spki_sha384"')
-    if raw_entry.get('tls_cert'):
+    if has_tls_cert:
+        tls_cert = raw_entry['tls_cert']
+        if not isinstance(tls_cert, str) or not tls_cert.strip():
+            die(f'proxy "{name}": "tls_cert" must be a non-empty string path (omit it to leave unpinned)')
         pin = spki_sha384_from_cert(
-            resolve(raw_entry['tls_cert'], 'tls_cert', name), name)
-    elif raw_entry.get('tls_spki_sha384'):
-        pin = spki_sha384_from_literal(raw_entry['tls_spki_sha384'], name)
+            resolve(tls_cert, 'tls_cert', name), name)
+    elif has_tls_pin:
+        tls_pin = raw_entry['tls_spki_sha384']
+        if not isinstance(tls_pin, str) or not tls_pin.strip():
+            die(f'proxy "{name}": "tls_spki_sha384" must be a non-empty string (omit it to leave unpinned)')
+        pin = spki_sha384_from_literal(tls_pin, name)
     else:
         pin = None
         print(f'[build] WARNING: proxy "{name}" has no "tls_cert" or '
@@ -440,12 +483,14 @@ out.append('// ── DEN END: PROXY_TABLE ──')
 
 with open(src_path, encoding='utf-8') as f:
     content = f.read()
-# The table only means something to the code it was generated for.  A tree
-# still carrying an older patch 006 (only possible with --skip-patches) would
-# compile, then fail every attestation and every pin check at run time.
+# Guard against --skip-patches leaving an older patch 006/012 in the tree.
 if '"denbrowser-attest:v3\\n"' not in content:
     die(f'{src_path} does not implement the v3 attestation token.\n'
         '       The source tree carries an older patch 006; run the build '
+        'without --skip-patches so the current patches are applied.')
+if 'VerifyProxyPin' in content and 'SEC_OID_SHA384' not in content:
+    die(f'{src_path} does not implement SHA-384 TLS pinning (patch 012).\n'
+        '       The source tree carries an older patch 012; run the build '
         'without --skip-patches so the current patches are applied.')
 pattern = re.compile(r'// ── DEN: PROXY_TABLE ──.*?// ── DEN END: PROXY_TABLE ──',
                      re.DOTALL)
@@ -464,6 +509,33 @@ print(f'[build] Injected proxy table ({len(entries)} proxy/proxies) into '
       f'DenBrowserAttest.cpp')
 PYEOF
 else
+    if [[ -f "$ATTEST_SRC" ]]; then
+        python3 - "$ATTEST_SRC" <<'PYEOF' || { echo "[build] ERROR: proxy table reset failed — aborting build."; exit 1; }
+import re, sys
+
+src_path = sys.argv[1]
+with open(src_path, encoding='utf-8') as f:
+    content = f.read()
+if '"denbrowser-attest:v3\\n"' not in content:
+    sys.exit('ERROR: DenBrowserAttest.cpp does not implement v3 attestation; run without --skip-patches.')
+if 'VerifyProxyPin' in content and 'SEC_OID_SHA384' not in content:
+    sys.exit('ERROR: DenBrowserAttest.cpp does not implement SHA-384 TLS pinning; run without --skip-patches.')
+empty = (
+    '// ── DEN: PROXY_TABLE ──\n'
+    'static const DenProxyEntry kDenProxies[] = {\n'
+    '  {nullptr, nullptr, nullptr, 0, nullptr},\n'
+    '};\n'
+    '// ── DEN END: PROXY_TABLE ──'
+)
+pattern = re.compile(r'// ── DEN: PROXY_TABLE ──.*?// ── DEN END: PROXY_TABLE ──', re.DOTALL)
+new_content, n = pattern.subn(lambda _: empty, content)
+if n != 1:
+    sys.exit(f'ERROR: PROXY_TABLE sentinels not found in {src_path} (expected 1, found {n})')
+with open(src_path, 'w', encoding='utf-8', newline='\n') as f:
+    f.write(new_content)
+print('[build] Reset proxy table to empty in DenBrowserAttest.cpp')
+PYEOF
+    fi
     echo "[build] No site-config.json — request attestation and proxy TLS pinning disabled."
 fi
 
@@ -492,7 +564,16 @@ VAR_NAMES = {
 }
 
 def inject(filepath, sentinel_name, items):
+    import os
     varname = VAR_NAMES[sentinel_name]
+    if not os.path.exists(filepath):
+        if not items:
+            print(f'[build] WARNING: {filepath} not found — skipping {sentinel_name}')
+            return
+        patch = '003' if sentinel_name == 'CLIPBOARD_SITES' else '014'
+        print(f'ERROR: {filepath} not found (patch {patch} not applied?) for non-empty {sentinel_name}',
+              file=sys.stderr)
+        sys.exit(1)
     with open(filepath, encoding='utf-8') as f:
         content = f.read()
     start = f'// ── DEN: {sentinel_name} ──'
@@ -507,7 +588,7 @@ def inject(filepath, sentinel_name, items):
         f'}};\n'
         f'{end}'
     )
-    new_content, n = pattern.subn(replacement, content)
+    new_content, n = pattern.subn(lambda _: replacement, content)
     if n == 0:
         print(f'ERROR: sentinel {sentinel_name} not found in {filepath}',
               file=sys.stderr)
@@ -516,12 +597,69 @@ def inject(filepath, sentinel_name, items):
         f.write(new_content)
     print(f'[build] Injected {sentinel_name} ({len(items)} entries) into {filepath}')
 
-inject(ncopy_path,         'CLIPBOARD_SITES', config.get('clipboard_sites', []))
-inject(content_parent_path,'CLIPBOARD_SITES', config.get('clipboard_sites', []))
-inject(site_filter_path,   'SITE_WHITELIST',  config.get('site_whitelist',  []))
-inject(site_filter_path,   'SITE_BLACKLIST',  config.get('site_blacklist',  []))
+HOST_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$')
+
+def normalize_hosts(raw, key):
+    if not isinstance(raw, list):
+        print(f'ERROR: site-config.json: "{key}" must be an array', file=sys.stderr)
+        sys.exit(1)
+    out = []
+    for item in raw:
+        if not isinstance(item, str):
+            print(f'ERROR: site-config.json: "{key}" entries must be strings', file=sys.stderr)
+            sys.exit(1)
+        norm = item.strip().lower().rstrip('.')
+        if not norm:
+            print(f'ERROR: site-config.json: "{key}" contains an empty hostname', file=sys.stderr)
+            sys.exit(1)
+        if not HOST_RE.match(norm):
+            print(f'ERROR: site-config.json: "{key}" contains invalid hostname {item!r}', file=sys.stderr)
+            sys.exit(1)
+        out.append(norm)
+    return out
+
+clipboard_sites = normalize_hosts(config.get('clipboard_sites', []), 'clipboard_sites')
+site_whitelist  = normalize_hosts(config.get('site_whitelist',  []), 'site_whitelist')
+site_blacklist  = normalize_hosts(config.get('site_blacklist',  []), 'site_blacklist')
+
+inject(ncopy_path,         'CLIPBOARD_SITES', clipboard_sites)
+inject(content_parent_path,'CLIPBOARD_SITES', clipboard_sites)
+inject(site_filter_path,   'SITE_WHITELIST',  site_whitelist)
+inject(site_filter_path,   'SITE_BLACKLIST',  site_blacklist)
 PYEOF
 else
+    python3 - "$NCOPY_SRC" "$CONTENT_PARENT_SRC" "$SITE_FILTER_SRC" <<'PYEOF' || { echo "[build] ERROR: site-config reset failed — aborting build."; exit 1; }
+import os, re, sys
+
+targets = [
+    (sys.argv[1], 'CLIPBOARD_SITES', 'kDenClipboardSites'),
+    (sys.argv[2], 'CLIPBOARD_SITES', 'kDenClipboardSites'),
+    (sys.argv[3], 'SITE_WHITELIST',  'kDenSiteWhitelist'),
+    (sys.argv[3], 'SITE_BLACKLIST',  'kDenSiteBlacklist'),
+]
+for filepath, sentinel_name, varname in targets:
+    if not os.path.exists(filepath):
+        continue
+    with open(filepath, encoding='utf-8') as f:
+        content = f.read()
+    start = f'// ── DEN: {sentinel_name} ──'
+    end   = f'// ── DEN END: {sentinel_name} ──'
+    pattern = re.compile(re.escape(start) + r'.*?' + re.escape(end), re.DOTALL)
+    replacement = (
+        f'{start}\n'
+        f'static const char* const {varname}[] = {{\n'
+        f'  nullptr\n'
+        f'}};\n'
+        f'{end}'
+    )
+    new_content, n = pattern.subn(lambda _: replacement, content)
+    if n == 0:
+        print(f'ERROR: sentinel {sentinel_name} not found in {filepath}', file=sys.stderr)
+        sys.exit(1)
+    with open(filepath, 'w', encoding='utf-8', newline='\n') as f:
+        f.write(new_content)
+    print(f'[build] Reset {sentinel_name} to empty in {filepath}')
+PYEOF
     echo "[build] No site-config.json — clipboard allow-list and site filter disabled."
 fi
 

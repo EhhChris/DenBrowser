@@ -90,56 +90,42 @@ upstream = "localhost:8443"
 # If the same CA also issues user certificates, the upstream cannot tell this
 # proxy from a user by CA alone: restrict who can reach the upstream, or have
 # it require this certificate's subject, or users can go around the proxy.
+# Because Pingora uses a fixed upstream signature-algorithm list, this option
+# supports only RSA and ECDSA P-256/P-384/P-521 listener keys (not ML-DSA,
+# RSA-PSS-restricted, Ed25519, or Ed448).
 # Default: false (no client certificate is offered).
 # upstream_present_tls_cert = true
 
-# OPTIONAL. What the TLS connection to the upstream must negotiate before a
-# request is sent over it. One of:
+# OPTIONAL. Minimum TLS parameters required on the upstream connection:
 #
-#   "cnsa2"   (default) CNSA 2.0: TLS 1.3 with TLS_AES_256_GCM_SHA384, and key
-#             establishment by ML-KEM-1024, as the SecP384r1MLKEM1024 hybrid or
-#             as MLKEM1024 alone. These are the listener's own parameters, so
-#             an upstream that is another DenBrowser proxy, or a server on
-#             OpenSSL 3.5 or later set to offer one of the two groups, passes.
-#   "cnsa1"   The same, and also CNSA 1.0 for an upstream without ML-KEM: ECDH
-#             on P-384, under TLS 1.3 with TLS_AES_256_GCM_SHA384 or under
-#             TLS 1.2 with ECDHE-ECDSA-AES256-GCM-SHA384 or
-#             ECDHE-RSA-AES256-GCM-SHA384. ML-KEM-1024 is still preferred
-#             where the upstream has it.
-#   "legacy"  Whatever pingora offers by default, unchecked: TLS 1.0 and later
-#             with OpenSSL's default groups, which include no ML-KEM-1024
-#             group. For an upstream that can meet neither profile above; it
-#             cannot reach one that accepts only the "cnsa2" groups.
+#   "cnsa2"   (default) TLS 1.3, TLS_AES_256_GCM_SHA384, and ML-KEM-1024
+#             (SecP384r1MLKEM1024 or MLKEM1024; requires OpenSSL 3.5+).
+#   "cnsa1"   "cnsa2" plus P-384 under TLS 1.3 or ECDHE-*-AES256-GCM-SHA384
+#             under TLS 1.2.
+#   "legacy"  Pingora's default TLS parameters, unchecked (no ML-KEM-1024).
 #
-# The proxy offers the upstream only the profile's groups, and checks the
-# protocol version and cipher suite once the connection is up, before any part
-# of the request is written. An upstream that falls short gets no request: the
-# browser is answered 502, the audit record is a failed forward with
-# "upstream error: UpstreamTlsProfile", and a warning in the log says what the
-# upstream negotiated. Anything but "cnsa2" is announced in a warning at every
-# start.
+# Groups are restricted in ClientHello; version and cipher are checked before
+# sending request bytes (failures return 502 with "UpstreamTlsProfile").
+# Non-default profiles log a warning at startup. --insecure-upstream leaves
+# the profile in force.
 #
-# NOT covered by any profile: the signature algorithm of the upstream's
-# handshake. The proxy cannot choose it (pingora offers a fixed list that
-# prefers the SHA-256 algorithms and has none for ML-DSA), so an upstream with
-# an RSA certificate usually signs its handshake over SHA-256. To get SHA-384,
-# restrict the upstream itself, for example in nginx:
-#   ssl_conf_command SignatureAlgorithms rsa_pss_rsae_sha384:ecdsa_secp384r1_sha384;
-# --insecure-upstream leaves the profile in force.
+# Under "cnsa2"/"cnsa1", the proxy uses HTTP/1.1 upstream so rejected sessions
+# drop immediately rather than returning to Pingora 0.9.1's HTTP/2 pool.
+# Because Pingora 0.9.1 lacks per-peer pre-handshake min_proto_version and
+# cipher_list, a trusted upstream (or any server under --insecure-upstream)
+# picking TLS 1.2 static RSA can still elicit a cleartext TLS 1.2 client cert
+# and CertificateVerify when upstream_present_tls_cert = true before rejection.
+#
+# Handshake signature algorithms are not covered (Pingora's fixed list prefers
+# SHA-256 and omits ML-DSA). To require SHA-384, restrict the upstream (e.g.
+# nginx: ssl_conf_command SignatureAlgorithms rsa_pss_rsae_sha384:ecdsa_secp384r1_sha384;).
 # upstream_tls_profile = "cnsa2"
 
-# REQUIRED. TLS identity presented to the browser. The browser pins the
-# certificate's SPKI, so rotating it requires rebuilding DenBrowser with the
-# new certificate or pin in config/site-config.json.
-#
-# The listener itself has one set of TLS parameters and no setting to relax
-# them: TLS 1.3 only, TLS_AES_256_GCM_SHA384 only, and key establishment by
-# ML-KEM-1024 (SecP384r1MLKEM1024, which DenBrowser offers, or MLKEM1024). A
-# client without one of those groups cannot connect; that includes a stock
-# browser, curl built on OpenSSL older than 3.5, and any attestation-bypass
-# client ([proxy_bypass]) that has not been set to offer one, for example
-#   curl --tlsv1.3 --curves SecP384r1MLKEM1024 ...
-# Session tickets are off: sessions are resumed from this process's memory.
+# REQUIRED. Listener TLS identity (SPKI-pinned by DenBrowser; rotation requires
+# rebuilding the browser). The listener enforces TLS 1.3, TLS_AES_256_GCM_SHA384,
+# ML-KEM-1024 (SecP384r1MLKEM1024 or MLKEM1024), and in-memory resumption with
+# session tickets disabled. Non-browser clients must offer one of those groups
+# (e.g. `curl --tlsv1.3 --curves SecP384r1MLKEM1024 ...`).
 tls_cert = "../build/proxy-tls.crt"
 tls_key = "../build/proxy-tls.key"
 
@@ -168,33 +154,19 @@ tls_key = "../build/proxy-tls.key"
 # tls_key_passphrase_file = "/run/secrets/proxy_tls_key_passphrase"
 # tls_key_passphrase = "..."
 
-# OPTIONAL. The signature algorithms the listener signs its own handshake with
-# and accepts from client certificates ([mtls]), as an OpenSSL list: TLS names
-# separated by colons. Default, the CNSA set, all over SHA-384:
+# OPTIONAL. Colon-separated OpenSSL TLS signature algorithms for listener
+# handshakes and mTLS clients. Default (SHA-384 CNSA set):
 #   mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384
-#
-# Which algorithm a handshake uses follows from the KEY in the certificate, so
-# this is the one listener parameter that depends on what your CA issues:
-#   - an RSA key of any size signs as rsa_pss_rsae_sha384: covered;
-#   - an ECDSA P-384 key signs as ecdsa_secp384r1_sha384: covered;
-#   - an ML-DSA-87 key signs as mldsa87: covered;
-#   - an ECDSA P-256 key can only sign as ecdsa_secp256r1_sha256, and an
-#     Ed25519 key only as ed25519: NOT covered.
-# With a key that is not covered in tls_cert, the proxy refuses to start and
-# names the algorithm to add. With one in a user's certificate, that user's
-# handshake fails ("peer did not return a certificate" in the log). If your CA
-# issues such certificates, list everything to allow, for example the default
-# plus P-256:
+# Covers RSA, ECDSA P-384, and ML-DSA-87 keys; ECDSA P-256 and Ed25519 require
+# overriding this setting (startup aborts if tls_key is incompatible or a name
+# is unknown; legacy OpenSSL "+" syntax is not pre-checked). Example adding P-256:
 #   tls_signature_algorithms = "mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:ecdsa_secp256r1_sha256"
-# A name OpenSSL does not know aborts startup, and so does a list that leaves
-# out the algorithm the key in tls_cert needs. The second check reads TLS
-# scheme names as written above; a list in OpenSSL's "ECDSA+SHA256" notation is
-# not checked, and if it does not cover the key every handshake fails with
-# "unsupported protocol" in the log.
 #
-# This restricts the signature made DURING the handshake. It does not restrict
-# the keys in a certificate chain or the algorithm its CA signed with: chains
-# are verified against client_ca / machine_ca as before.
+# Under RFC 8446 §4.2.3, without signature_algorithms_cert, strict TLS 1.3
+# clients (e.g. Java JSSE, Windows Schannel) also check mTLS client-cert CA
+# signatures against this list; OpenSSL/curl/Python and Firefox/NSS do not.
+# Adding ecdsa_secp256r1_sha256 or rsa_pss_*_sha256 also permits those for
+# handshake signing.
 # tls_signature_algorithms = ""
 
 # ---------------------------------------------------------------------------
@@ -235,16 +207,9 @@ path = "/healthz"
 # ---------------------------------------------------------------------------
 
 [attestation]
-# REQUIRED.  Path to this proxy's ML-KEM-1024 attestation private key
-# (unencrypted PKCS#8 PEM, "BEGIN PRIVATE KEY") — the private half of the public
-# key baked into the browser build for this proxy.  It is what decrypts
-# per-request attestation tokens, so the proxy exits at startup if this is
-# unset, unreadable, encrypted, or not an ML-KEM-1024 key, rather than coming
-# up and rejecting every attested request.
-#
-# Generate with:  scripts/gen-attest-key.sh --name <proxy>
-# (needs OpenSSL 3.5 or later) and reference the matching <proxy>-public.der
-# from the browser build's config/site-config.json "proxies" entry.
+# REQUIRED. Unencrypted PKCS#8 PEM ML-KEM-1024 private key paired with the
+# public key baked into the browser build (scripts/gen-attest-key.sh --name <proxy>).
+# Startup aborts if unset, unreadable, encrypted, or wrong algorithm.
 #
 # Relative paths resolve against the proxy's working directory (the default
 # below assumes running from proxy/ against a dev key in build/).  A deployment

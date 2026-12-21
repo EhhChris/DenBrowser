@@ -43,7 +43,7 @@ that line once the patch contains real diff content.
 | Preferences/policies | `browser/components/enterprisepolicies/` |
 | New-tab page routing | `browser/components/about/AboutRedirector.cpp` + `components.conf` (registers `about:denbrowserhome`), `browser/modules/AboutNewTab.sys.mjs` (pins `newTabURL`), `browser/base/content/denbrowser-newtab.{html,css}` |
 | Bookmarks (read-only) | `toolkit/components/places/Bookmarks.sys.mjs` |
-| Request attestation token, proxy TLS pin | `netwerk/base/DenBrowserAttest.cpp`; `security/nss.symbols` exports the NSS ML-KEM call it uses |
+| Request attestation token, proxy TLS pin | `netwerk/base/DenBrowserAttest.cpp` (`IsProxyHost()` + `VerifyProxyPin()`); `security/manager/ssl/CommonSocketControl.cpp` (coalescing block); `security/nss.symbols` exports `PK11_Encapsulate` |
 | Windows machine-certificate header | `netwerk/base/DenBrowserAttest.cpp` |
-| TLS key-exchange group offered to proxy hosts | `security/manager/ssl/nsNSSIOLayer.cpp` (a proxy-host branch in front of Firefox's compiled-in lists); the host test is `IsProxyHost()` in `netwerk/base/DenBrowserAttest.cpp` |
+| Proxy-host CNSA 2.0 TLS enforcement | `security/manager/ssl/nsNSSIOLayer.cpp` (forces TLS 1.3, `TLS_AES_256_GCM_SHA384`, and `SecP384r1MLKEM1024` for hosts matching `denbrowser::IsProxyHost()` from patch 012) |
 | Windows process-memory DACL | `mozglue/misc/DenBrowserProcessSecurity.*`, Windows launcher and child-process creation paths |

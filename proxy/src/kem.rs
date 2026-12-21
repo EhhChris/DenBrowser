@@ -1,19 +1,8 @@
-//! ML-KEM-1024 (FIPS 203), the key establishment behind attestation tokens.
+//! ML-KEM-1024 (FIPS 203) key establishment for attestation tokens.
 //!
-//! For every request the browser encapsulates a fresh shared secret to this
-//! proxy's public key and puts the resulting ciphertext at the front of its
-//! token; the proxy recovers the secret with the private key (see `attest`).
-//! ML-KEM-1024 is the key-establishment algorithm of CNSA 2.0.
-//!
-//! Keys are parsed by OpenSSL, so `[attestation] private_key` is the PKCS#8 PEM
-//! that `openssl genpkey -algorithm ML-KEM-1024` writes, in any of the
-//! encodings OpenSSL reads: the 64-byte seed, the expanded key, or both.
-//!
-//! The `openssl` crate wraps key parsing but not the KEM operations
-//! themselves, so [`decapsulate`](DecapsulationKey::decapsulate) and
-//! [`encapsulate`](EncapsulationKey::encapsulate) call `EVP_PKEY_decapsulate`
-//! and `EVP_PKEY_encapsulate` through `openssl-sys`.  They are the proxy's only
-//! `unsafe` code.
+//! Parses PKCS#8 PEM keys via OpenSSL (seed, expanded, or both) and calls
+//! `EVP_PKEY_{encapsulate,decapsulate}` via `openssl-sys` because the `openssl`
+//! crate does not wrap KEM operations.
 
 use std::ptr;
 
@@ -21,6 +10,7 @@ use foreign_types::ForeignType;
 use openssl::error::ErrorStack;
 use openssl::pkey::{KeyType, PKey, Private, Public};
 use openssl::pkey_ctx::PkeyCtx;
+use zeroize::Zeroizing;
 
 /// Bytes in an ML-KEM-1024 ciphertext (FIPS 203, table 3).
 pub const CIPHERTEXT_LEN: usize = 1568;
@@ -28,11 +18,39 @@ pub const CIPHERTEXT_LEN: usize = 1568;
 /// Bytes in the shared secret, the same for every ML-KEM parameter set.
 pub const SHARED_SECRET_LEN: usize = 32;
 
-/// The secret both sides hold after one encapsulation.
-pub type SharedSecret = [u8; SHARED_SECRET_LEN];
+/// The secret both sides hold after one encapsulation; zeroized on drop.
+pub struct SharedSecret(Zeroizing<[u8; SHARED_SECRET_LEN]>);
 
-/// `Err` with OpenSSL's queued errors unless `ret`, the return value of an EVP
-/// call, reports success.
+impl SharedSecret {
+    pub fn as_bytes(&self) -> &[u8; SHARED_SECRET_LEN] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SharedSecret {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for SharedSecret {
+    fn eq(&self, other: &Self) -> bool {
+        openssl::memcmp::eq(self.as_bytes(), other.as_bytes())
+    }
+}
+
+#[cfg(test)]
+impl Eq for SharedSecret {}
+
+#[cfg(test)]
+impl std::fmt::Debug for SharedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharedSecret(<redacted>)")
+    }
+}
+
+/// Convert an OpenSSL `EVP` return code (> 0) into a `Result`.
 fn cvt(ret: std::ffi::c_int) -> Result<(), ErrorStack> {
     if ret > 0 {
         Ok(())
@@ -45,27 +63,22 @@ fn cvt(ret: std::ffi::c_int) -> Result<(), ErrorStack> {
 pub struct DecapsulationKey(PKey<Private>);
 
 impl DecapsulationKey {
-    /// Parse an unencrypted PKCS#8 PEM and check that the key can do its job.
-    ///
-    /// The last step is a round trip through the key's own public half.  It
-    /// costs well under a millisecond and turns an OpenSSL without a working
-    /// ML-KEM into a startup failure rather than a 403 for every request.
+    /// Parse an unencrypted PKCS#8 PEM ML-KEM-1024 private key and run a
+    /// startup self-test round trip.
     pub fn from_pem(pem: &[u8]) -> anyhow::Result<Self> {
-        // OpenSSL calls this only for an encrypted key.  Answering it, rather
-        // than passing no callback, keeps OpenSSL from prompting on the
-        // terminal, where a foreground run would block (see `tls_key`).
+        // Callback prevents OpenSSL from prompting on stdin for encrypted keys.
         let mut encrypted = false;
         let parsed = PKey::private_key_from_pem_callback(pem, |_| {
             encrypted = true;
             Ok(0)
         });
-        let key = match parsed {
-            Ok(key) => key,
-            Err(_) if encrypted => anyhow::bail!(
+        let key = match (parsed, encrypted) {
+            (_, true) => anyhow::bail!(
                 "the key is encrypted — an attestation key has no passphrase setting, \
                  so store it unencrypted and protect the file itself"
             ),
-            Err(e) => return Err(e.into()),
+            (Ok(key), false) => key,
+            (Err(e), false) => return Err(e.into()),
         };
         if !key.is_a(KeyType::ML_KEM_1024) {
             anyhow::bail!(
@@ -83,7 +96,7 @@ impl DecapsulationKey {
     fn check_round_trip(&self) -> anyhow::Result<()> {
         let (ciphertext, sent) = self.encapsulation_key()?.encapsulate()?;
         let received = self.decapsulate(&ciphertext)?;
-        if !openssl::memcmp::eq(&sent, &received) {
+        if !openssl::memcmp::eq(sent.as_bytes(), received.as_bytes()) {
             anyhow::bail!("decapsulation returned a different secret than encapsulation");
         }
         Ok(())
@@ -100,22 +113,23 @@ impl DecapsulationKey {
         self.0.public_eq(&other.0)
     }
 
-    /// Recover the shared secret `ciphertext` was encapsulated with.
+    /// Recover the shared secret for `ciphertext`.
     ///
-    /// ML-KEM rejects implicitly: a ciphertext that was not made for this key
-    /// still yields a secret, one that is pseudorandom and unknown to whoever
-    /// made the ciphertext.  So for a well-sized input this returns `Ok`
-    /// either way, and the caller learns of a wrong key only when the secret
-    /// fails to authenticate what it was meant to protect.  `Err` is a
-    /// ciphertext of the wrong length or a failure inside OpenSSL.
-    pub fn decapsulate(&self, ciphertext: &[u8]) -> Result<SharedSecret, ErrorStack> {
+    /// ML-KEM rejects implicitly: a mismatched ciphertext yields a pseudorandom
+    /// secret (caught by GCM authentication). `Err` means wrong length or an
+    /// OpenSSL failure.
+    pub fn decapsulate(&self, ciphertext: &[u8]) -> anyhow::Result<SharedSecret> {
+        if ciphertext.len() != CIPHERTEXT_LEN {
+            anyhow::bail!(
+                "invalid ML-KEM-1024 ciphertext length: got {} bytes, expected {CIPHERTEXT_LEN}",
+                ciphertext.len()
+            );
+        }
         let ctx = PkeyCtx::new(&self.0)?;
-        let mut secret = [0u8; SHARED_SECRET_LEN];
+        let mut secret = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
         let mut secret_len = secret.len();
-        // SAFETY: `ctx` is a valid EVP_PKEY_CTX for the whole block.  `secret`
-        // is writable for `secret_len` bytes, which is what OpenSSL is told,
-        // and `ciphertext` is readable for the length passed with it.  OpenSSL
-        // keeps none of these pointers past the call.
+        // SAFETY: `ctx` is valid; `secret` is writable for `secret_len` and
+        // `ciphertext` is readable for `ciphertext.len()`. OpenSSL retains neither.
         unsafe {
             cvt(openssl_sys::EVP_PKEY_decapsulate_init(
                 ctx.as_ptr(),
@@ -130,10 +144,11 @@ impl DecapsulationKey {
             ))?;
         }
         if secret_len != SHARED_SECRET_LEN {
-            // Not ML-KEM, then; `from_pem` rules that out.
-            return Err(ErrorStack::get());
+            anyhow::bail!(
+                "unexpected ML-KEM-1024 shared secret length: got {secret_len}, expected {SHARED_SECRET_LEN}"
+            );
         }
-        Ok(secret)
+        Ok(SharedSecret(secret))
     }
 }
 
@@ -143,14 +158,14 @@ pub struct EncapsulationKey(PKey<Public>);
 impl EncapsulationKey {
     /// A fresh shared secret and the ciphertext that carries it to the holder
     /// of the private key.
-    pub fn encapsulate(&self) -> Result<(Vec<u8>, SharedSecret), ErrorStack> {
+    pub fn encapsulate(&self) -> anyhow::Result<(Vec<u8>, SharedSecret)> {
         let ctx = PkeyCtx::new(&self.0)?;
         let mut ciphertext = vec![0u8; CIPHERTEXT_LEN];
         let mut ciphertext_len = ciphertext.len();
-        let mut secret = [0u8; SHARED_SECRET_LEN];
+        let mut secret = Zeroizing::new([0u8; SHARED_SECRET_LEN]);
         let mut secret_len = secret.len();
-        // SAFETY: as in `decapsulate`: `ctx` is valid for the whole block, and
-        // each buffer is writable for the length OpenSSL is given for it.
+        // SAFETY: `ctx` is valid; `ciphertext` and `secret` are writable for
+        // the lengths passed to OpenSSL, which retains neither pointer.
         unsafe {
             cvt(openssl_sys::EVP_PKEY_encapsulate_init(
                 ctx.as_ptr(),
@@ -165,9 +180,12 @@ impl EncapsulationKey {
             ))?;
         }
         if ciphertext_len != CIPHERTEXT_LEN || secret_len != SHARED_SECRET_LEN {
-            return Err(ErrorStack::get());
+            anyhow::bail!(
+                "unexpected ML-KEM-1024 encapsulate output lengths: ciphertext={ciphertext_len} \
+                 (expected {CIPHERTEXT_LEN}), secret={secret_len} (expected {SHARED_SECRET_LEN})"
+            );
         }
-        Ok((ciphertext, secret))
+        Ok((ciphertext, SharedSecret(secret)))
     }
 }
 
@@ -176,21 +194,18 @@ pub(crate) mod tests {
     use super::*;
 
     impl DecapsulationKey {
-        /// A fresh key pair.
         pub(crate) fn generate() -> Self {
-            let mut seed = [0u8; 64];
-            openssl::rand::rand_bytes(&mut seed).unwrap();
-            Self(PKey::private_key_from_seed(None, KeyType::ML_KEM_1024, None, &seed).unwrap())
+            let mut seed = Zeroizing::new([0u8; 64]);
+            openssl::rand::rand_bytes(&mut *seed).unwrap();
+            Self(PKey::private_key_from_seed(None, KeyType::ML_KEM_1024, None, &*seed).unwrap())
         }
 
-        /// PKCS#8 PEM, the form `[attestation] private_key` names.
         pub(crate) fn to_pem(&self) -> String {
             String::from_utf8(self.0.private_key_to_pem_pkcs8().unwrap()).unwrap()
         }
     }
 
     impl EncapsulationKey {
-        /// SubjectPublicKeyInfo DER, the form `build.sh` embeds in the browser.
         pub(crate) fn to_spki_der(&self) -> Vec<u8> {
             self.0.public_key_to_der().unwrap()
         }
@@ -215,13 +230,12 @@ pub(crate) mod tests {
 
     #[test]
     fn another_keys_ciphertext_yields_an_unrelated_secret() {
-        // Implicit rejection: no error, and nothing the sender could predict.
         let key = DecapsulationKey::generate();
         let other = DecapsulationKey::generate();
         let (ciphertext, sent) = other.encapsulation_key().unwrap().encapsulate().unwrap();
         let received = key.decapsulate(&ciphertext).unwrap();
         assert_ne!(received, sent);
-        // Deterministic, as FIPS 203 requires, so a retry learns nothing new.
+        // Implicit rejection must be deterministic (FIPS 203).
         assert_eq!(key.decapsulate(&ciphertext).unwrap(), received);
     }
 
@@ -235,7 +249,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_public_key_is_a_1590_byte_spki() {
-        // The size `build.sh` checks before it embeds the key in a browser.
         let public = DecapsulationKey::generate().encapsulation_key().unwrap();
         assert_eq!(public.to_spki_der().len(), 1590);
     }
@@ -248,7 +261,6 @@ pub(crate) mod tests {
         let reloaded = DecapsulationKey::from_pem(pem.as_bytes()).unwrap();
         assert!(reloaded.same_key(&key));
         assert!(!reloaded.same_key(&DecapsulationKey::generate()));
-        // Line endings are not part of the key.
         let crlf = pem.replace('\n', "\r\n");
         assert!(DecapsulationKey::from_pem(crlf.as_bytes()).unwrap().same_key(&key));
     }
@@ -276,12 +288,14 @@ pub(crate) mod tests {
     #[test]
     fn an_encrypted_key_is_refused_without_prompting() {
         let key = DecapsulationKey::generate();
-        let pem = key
-            .0
-            .private_key_to_pem_pkcs8_passphrase(openssl::symm::Cipher::aes_256_cbc(), b"secret")
-            .unwrap();
-        let error = DecapsulationKey::from_pem(&pem).err().unwrap().to_string();
-        assert!(error.contains("the key is encrypted"), "{error}");
+        for pass in [b"secret".as_slice(), b"".as_slice()] {
+            let pem = key
+                .0
+                .private_key_to_pem_pkcs8_passphrase(openssl::symm::Cipher::aes_256_cbc(), pass)
+                .unwrap();
+            let error = DecapsulationKey::from_pem(&pem).err().unwrap().to_string();
+            assert!(error.contains("the key is encrypted"), "{error}");
+        }
     }
 
     #[test]

@@ -27,20 +27,9 @@
 #   build/<name>-public.pem   — matching public key   (not secret)
 #   build/<name>-public.der   — public key in DER form (baked into the build)
 #
-# The keypair is ML-KEM-1024 (FIPS 203), the key-establishment algorithm of
-# CNSA 2.0: the browser encapsulates a fresh secret to the public key for every
-# request, and only the proxy holding the private key can recover it.
-#
-# Requirements: OpenSSL 3.5 or later, the first release with ML-KEM.  Set
-# OPENSSL to use another binary than the "openssl" on PATH:
-#
-#   OPENSSL=/opt/openssl-3.5/bin/openssl ./scripts/gen-attest-key.sh
-#
-# Where no such OpenSSL is at hand, the script falls back to Python with a
-# "cryptography" package that has ML-KEM (set PYTHON to choose the
-# interpreter); the test clients under test/ need that package anyway.  The two
-# write the private key in different but equivalent PKCS#8 encodings, and the
-# proxy reads both.
+# Requires OpenSSL 3.5+ (override with OPENSSL=/path/to/openssl), or falls
+# back to Python cryptography>=48 linked against OpenSSL 3.5+ (override with
+# PYTHON=/path/to/python). Both emit equivalent PKCS#8 ML-KEM-1024 keys.
 #
 # This script does NOT modify the Firefox source tree.  The public key reaches
 # the binary through config/site-config.json: add (or update) a "proxies" entry
@@ -75,7 +64,7 @@ FORCE=0
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --name)  NAME="$2"; shift 2 ;;
+        --name)  NAME="${2:?--name requires a value}"; shift 2 ;;
         --force) FORCE=1;   shift ;;
         -h|--help)
             echo "Usage: $0 [--name NAME] [--force]"
@@ -110,10 +99,12 @@ OPENSSL="${OPENSSL:-openssl}"
 PYTHON="${PYTHON:-python3}"
 
 openssl_has_mlkem() {
-    "$OPENSSL" list -kem-algorithms 2>/dev/null | grep -q 'ML-KEM-1024'
+    local out
+    out=$("$OPENSSL" list -kem-algorithms 2>/dev/null || true)
+    [[ "$out" == *ML-KEM-1024* ]]
 }
 python_has_mlkem() {
-    "$PYTHON" -c 'from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey' \
+    "$PYTHON" -c 'from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey; MLKEM1024PrivateKey.generate()' \
         2>/dev/null
 }
 
@@ -125,24 +116,29 @@ else
     echo "[gen-attest-key] ERROR: nothing here can generate an ML-KEM-1024 key." >&2
     echo "[gen-attest-key]        \"$OPENSSL\" is $("$OPENSSL" version 2>/dev/null || echo "not installed");" >&2
     echo "[gen-attest-key]        ML-KEM needs OpenSSL 3.5 or later.  Either point OPENSSL" >&2
-    echo "[gen-attest-key]        at a newer binary, or install a Python \"cryptography\"" >&2
-    echo "[gen-attest-key]        package with ML-KEM (pip install -U cryptography) and" >&2
-    echo "[gen-attest-key]        run this again." >&2
+    echo "[gen-attest-key]        at a newer binary, or install Python cryptography>=48" >&2
+    echo "[gen-attest-key]        (pip install -U 'cryptography>=48') linked against OpenSSL 3.5+" >&2
+    echo "[gen-attest-key]        and run this again." >&2
     exit 1
 fi
 
 # ── 2. Generate the keypair and its public half (PEM + DER) ──────────────────
 echo "[gen-attest-key] Generating ML-KEM-1024 keypair for \"$NAME\" with $TOOL..."
-# The private key is created unreadable to anyone else, not narrowed afterwards.
-# That only holds for a file that does not exist yet: written over an old key
-# (--force), the new one would keep the old file's mode until the chmod below.
-rm -f "$PRIV" "$PUB_PEM" "$PUB_DER"
-if [[ "$TOOL" == openssl ]]; then
-    (umask 077 && "$OPENSSL" genpkey -algorithm ML-KEM-1024 -out "$PRIV")
-    "$OPENSSL" pkey -in "$PRIV" -pubout -out "$PUB_PEM"
-    "$OPENSSL" pkey -in "$PRIV" -pubout -outform DER -out "$PUB_DER"
-else
-    (umask 077 && "$PYTHON" - "$PRIV" "$PUB_PEM" "$PUB_DER" <<'PY'
+# Stage in a 0700 temp dir inside build/ so existing keys survive a failure
+# under --force and the new private key is created 0600 from the start.
+TMP_DIR="$(umask 077 && mktemp -d "$BUILD_DIR/.gen-attest-key.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+TMP_PRIV="$NAME-private.pem"
+TMP_PUB_PEM="$NAME-public.pem"
+TMP_PUB_DER="$NAME-public.der"
+(
+    cd "$TMP_DIR"
+    if [[ "$TOOL" == openssl ]]; then
+        (umask 077 && "$OPENSSL" genpkey -algorithm ML-KEM-1024 -out "$TMP_PRIV")
+        "$OPENSSL" pkey -in "$TMP_PRIV" -pubout -out "$TMP_PUB_PEM"
+        "$OPENSSL" pkey -in "$TMP_PRIV" -pubout -outform DER -out "$TMP_PUB_DER"
+    else
+        (umask 077 && "$PYTHON" - "$TMP_PRIV" "$TMP_PUB_PEM" "$TMP_PUB_DER" <<'PY'
 import sys
 
 from cryptography.hazmat.primitives import serialization
@@ -162,19 +158,22 @@ with open(public_pem_path, "wb") as f:
 with open(public_der_path, "wb") as f:
     f.write(key.public_key().public_bytes(serialization.Encoding.DER, spki))
 PY
-    )
-    chmod 644 "$PUB_PEM" "$PUB_DER"
-fi
-chmod 600 "$PRIV"
+        )
+    fi
+)
+chmod 600 "$TMP_DIR/$TMP_PRIV"
+chmod 644 "$TMP_DIR/$TMP_PUB_PEM" "$TMP_DIR/$TMP_PUB_DER"
 
-# An ML-KEM-1024 SubjectPublicKeyInfo is always this long: a 22-byte header and
-# the 1568-byte key.  build.sh checks the same thing before embedding it.
-KEY_SIZE=$(wc -c < "$PUB_DER" | tr -d ' ')
+# ML-KEM-1024 SPKI DER is always 1590 bytes (22-byte header + 1568-byte key).
+KEY_SIZE=$(wc -c < "$TMP_DIR/$TMP_PUB_DER" | tr -d '[:space:]')
 if [[ "$KEY_SIZE" != 1590 ]]; then
-    echo "[gen-attest-key] ERROR: $PUB_DER is $KEY_SIZE bytes, not the 1590 of an" >&2
+    echo "[gen-attest-key] ERROR: $TMP_PUB_DER is $KEY_SIZE bytes, not the 1590 of an" >&2
     echo "[gen-attest-key]        ML-KEM-1024 public key." >&2
     exit 1
 fi
+mv -f "$TMP_DIR/$TMP_PRIV" "$PRIV"
+mv -f "$TMP_DIR/$TMP_PUB_PEM" "$PUB_PEM"
+mv -f "$TMP_DIR/$TMP_PUB_DER" "$PUB_DER"
 echo "[gen-attest-key] Public key DER: $KEY_SIZE bytes"
 
 # ── 3. Summary ────────────────────────────────────────────────────────────────

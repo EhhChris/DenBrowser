@@ -21,6 +21,7 @@
 
 use pingora_core::tls::pkey::{PKey, Private};
 use tracing::warn;
+use zeroize::Zeroizing;
 
 use crate::config::ProxyConfig;
 
@@ -33,19 +34,23 @@ use crate::config::ProxyConfig;
 /// because it usually means the key is not protected at rest the way the
 /// operator believes.
 pub fn load(cfg: &ProxyConfig) -> anyhow::Result<PKey<Private>> {
-    let pem = std::fs::read(&cfg.tls_key)
-        .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_key {}: {e}", cfg.tls_key))?;
+    let pem = Zeroizing::new(
+        std::fs::read(&cfg.tls_key)
+            .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_key {}: {e}", cfg.tls_key))?,
+    );
     let passphrase = passphrase(cfg)?;
 
     // Set by the callback, which OpenSSL calls only for an encrypted key — and
     // at most once, because it caches the answer across the decoders it tries.
     let mut encrypted = false;
+    let mut too_long = false;
     let parsed = PKey::private_key_from_pem_callback(&pem, |buf| {
         encrypted = true;
-        let pass = passphrase.as_deref().unwrap_or_default();
+        let pass = passphrase.as_ref().map(|p| p.as_slice()).unwrap_or(&[]);
         // OpenSSL offers about 1 KiB.  A longer passphrase could only be
-        // truncated into a wrong one, so supply none and let decryption fail.
+        // truncated into a wrong one, so refuse it instead of supplying "".
         let Some(dest) = buf.get_mut(..pass.len()) else {
+            too_long = true;
             return Ok(0);
         };
         dest.copy_from_slice(pass);
@@ -60,14 +65,18 @@ pub fn load(cfg: &ProxyConfig) -> anyhow::Result<PKey<Private>> {
             );
             Ok(key)
         }
-        (Ok(key), _) => Ok(key),
-        // OpenSSL asked for a passphrase there was none to give: name the
-        // settings, rather than surfacing a bare "bad decrypt".
-        (Err(_), true) if passphrase.is_none() => anyhow::bail!(
+        // OpenSSL treats returning 0 from the callback as an empty passphrase "",
+        // so check `encrypted` even when parsing returned Ok.
+        (_, true) if passphrase.is_none() => anyhow::bail!(
             "[proxy].tls_key {} is encrypted but no passphrase is configured — set \
              [proxy].tls_key_passphrase_file (or [proxy].tls_key_passphrase)",
             cfg.tls_key
         ),
+        (_, true) if too_long => anyhow::bail!(
+            "the passphrase for [proxy].tls_key {} exceeds OpenSSL's buffer limit",
+            cfg.tls_key
+        ),
+        (Ok(key), _) => Ok(key),
         (Err(e), true) => anyhow::bail!(
             "cannot decrypt [proxy].tls_key {} with the configured passphrase: {e}",
             cfg.tls_key
@@ -79,16 +88,20 @@ pub fn load(cfg: &ProxyConfig) -> anyhow::Result<PKey<Private>> {
 /// The passphrase configured for `tls_key`, if any: `tls_key_passphrase` as
 /// written, or the first line of `tls_key_passphrase_file`.  That at most one
 /// is set is checked by [`ProxyConfig::validate`].
-fn passphrase(cfg: &ProxyConfig) -> anyhow::Result<Option<Vec<u8>>> {
+fn passphrase(cfg: &ProxyConfig) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
     if !cfg.tls_key_passphrase.is_empty() {
-        return Ok(Some(cfg.tls_key_passphrase.expose().as_bytes().to_vec()));
+        return Ok(Some(Zeroizing::new(
+            cfg.tls_key_passphrase.expose().as_bytes().to_vec(),
+        )));
     }
     let path = &cfg.tls_key_passphrase_file;
     if path.is_empty() {
         return Ok(None);
     }
-    let contents = std::fs::read(path)
-        .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_key_passphrase_file {path}: {e}"))?;
+    let contents = Zeroizing::new(
+        std::fs::read(path)
+            .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_key_passphrase_file {path}: {e}"))?,
+    );
     // First line only, without its line ending — how OpenSSL's own
     // `-passin file:` reads it, so a file that unlocks the key there unlocks it
     // here, and the newline `echo` appends is not taken as part of it.  A
@@ -100,7 +113,7 @@ fn passphrase(cfg: &ProxyConfig) -> anyhow::Result<Option<Vec<u8>>> {
             "[proxy].tls_key_passphrase_file {path} is empty — its first line must be the passphrase"
         );
     }
-    Ok(Some(line.to_vec()))
+    Ok(Some(Zeroizing::new(line.to_vec())))
 }
 
 #[cfg(test)]
@@ -300,5 +313,36 @@ mod tests {
             error.contains("cannot parse [proxy].tls_key"),
             "got: {error}"
         );
+    }
+
+    #[test]
+    fn rejects_an_empty_passphrase_encrypted_key_without_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rsa_key();
+        let pem = key
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"")
+            .unwrap();
+        let error = load(&cfg(write(&dir, "tls.key", &pem)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("is encrypted but no passphrase is configured"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_passphrase_longer_than_openssl_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rsa_key();
+        let pem = key
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"")
+            .unwrap();
+        let c = ProxyConfig {
+            tls_key_passphrase: "x".repeat(2048).as_str().into(),
+            ..cfg(write(&dir, "tls.key", &pem))
+        };
+        let error = load(&c).unwrap_err().to_string();
+        assert!(error.contains("exceeds OpenSSL's buffer limit"), "got: {error}");
     }
 }

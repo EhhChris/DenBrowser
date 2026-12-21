@@ -12,10 +12,8 @@
 #   (test/attestation/test_roundtrip.py and the proxy stress tester) can present
 #   it exactly as a real browser would.
 #
-#   Keys are RSA-4096 and certificates are signed over SHA-384.  The proxy's
-#   listener accepts handshake signatures over SHA-384 only by default (see
-#   [proxy].tls_signature_algorithms), which an RSA key satisfies as
-#   rsa_pss_rsae_sha384.
+#   RSA-4096 keys signed over SHA-384 (satisfies the proxy's default
+#   [proxy].tls_signature_algorithms as rsa_pss_rsae_sha384).
 #
 #   Unlike the attestation public key (gen-attest-key.sh) and the TLS SPKI pin
 #   (gen-proxy-tls.sh), nothing here is baked into the browser build — this is
@@ -56,30 +54,43 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="$ROOT_DIR/build"
 
+OPENSSL="${OPENSSL:-openssl}"
 CN="denbrowser-user"
 CA_CN="DenBrowser Test User CA"
 DAYS=3650
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --cn)    CN="$2";    shift 2 ;;
-        --ca-cn) CA_CN="$2"; shift 2 ;;
-        --days)  DAYS="$2";  shift 2 ;;
+        --cn)    CN="${2:?--cn requires a value}";       shift 2 ;;
+        --ca-cn) CA_CN="${2:?--ca-cn requires a value}"; shift 2 ;;
+        --days)  DAYS="${2:?--days requires a value}";   shift 2 ;;
+        -h|--help)
+            echo "Usage: $0 [--cn CN] [--ca-cn CA_CN] [--days DAYS]"
+            exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 1 ;;
     esac
 done
 
+for pair in "--cn:$CN" "--ca-cn:$CA_CN"; do
+    label="${pair%%:*}"
+    val="${pair#*:}"
+    if [[ -z "$val" || "$val" == */* || "$val" == *,* || "$val" == *+* || "$val" == *\\* \
+          || "$val" == *#* || "$val" == *=* || "$val" =~ [[:cntrl:]] ]]; then
+        echo "[gen-user-cert] ERROR: invalid $label value: $val" >&2
+        exit 1
+    fi
+done
+
 mkdir -p "$BUILD_DIR"
-# Operate from inside build/ so every openssl file argument is a bare filename
-# (see the MSYS_NO_PATHCONV note above).  Paths shown to the user stay
-# repo-root-relative ("build/...") since that is where the test commands run.
-cd "$BUILD_DIR"
+TMP_DIR="$(umask 077 && mktemp -d "$BUILD_DIR/.gen-user-cert.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+cd "$TMP_DIR"
 
 # ── 1. CA keypair + self-signed CA cert ──────────────────────────────────────
 echo "[gen-user-cert] Generating mTLS CA (CN=$CA_CN, ${DAYS}d)..."
-openssl genrsa -out user-ca.key 4096
+(umask 077 && "$OPENSSL" genrsa -out user-ca.key 4096)
 chmod 600 user-ca.key
-openssl req -x509 -new -key user-ca.key -sha384 -days "$DAYS" \
+"$OPENSSL" req -x509 -new -key user-ca.key -sha384 -days "$DAYS" \
     -subj "/CN=$CA_CN" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -87,9 +98,9 @@ openssl req -x509 -new -key user-ca.key -sha384 -days "$DAYS" \
 
 # ── 2. User keypair + CSR ────────────────────────────────────────────────────
 echo "[gen-user-cert] Generating user client cert (CN=$CN, ${DAYS}d)..."
-openssl genrsa -out user-cert.key 4096
+(umask 077 && "$OPENSSL" genrsa -out user-cert.key 4096)
 chmod 600 user-cert.key
-openssl req -new -key user-cert.key -sha384 -subj "/CN=$CN" -out user-cert.csr
+"$OPENSSL" req -new -key user-cert.key -sha384 -subj "/CN=$CN" -out user-cert.csr
 
 # ── 3. Sign the user cert with the CA ────────────────────────────────────────
 # clientAuth EKU marks it as a client certificate, and a matching SAN DNS entry
@@ -97,14 +108,15 @@ openssl req -new -key user-cert.key -sha384 -subj "/CN=$CN" -out user-cert.csr
 # this identity.  A real temp extfile (not process substitution) keeps this
 # working under Git Bash on Windows.
 printf 'extendedKeyUsage=clientAuth\nkeyUsage=critical,digitalSignature\nsubjectAltName=DNS:%s\n' "$CN" > user-cert.ext
-openssl x509 -req -in user-cert.csr -CA user-ca.crt -CAkey user-ca.key \
+"$OPENSSL" x509 -req -in user-cert.csr -CA user-ca.crt -CAkey user-ca.key \
     -CAcreateserial -sha384 -days "$DAYS" \
     -extfile user-cert.ext \
     -out user-cert.crt
-rm -f user-cert.csr user-cert.ext
 
-cat user-cert.crt user-cert.key > user-cert.pem
-chmod 600 user-cert.pem
+(umask 077 && cat user-cert.crt user-cert.key > user-cert.pem)
+chmod 600 user-ca.key user-cert.key user-cert.pem
+chmod 644 user-ca.crt user-cert.crt
+mv -f user-ca.key user-ca.crt user-cert.key user-cert.crt user-cert.pem "$BUILD_DIR/"
 
 # ── 4. Summary ────────────────────────────────────────────────────────────────
 cat <<EOF

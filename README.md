@@ -35,7 +35,7 @@ context that they usually carry across point releases unmodified.
 - For the attestation proxy's key material and its test tools: OpenSSL 3.5 or
   later, the first release with ML-KEM. `scripts/gen-attest-key.sh` uses the
   `openssl` on `PATH` when it is new enough and otherwise Python's
-  `cryptography` package, version 47 or later. See
+  `cryptography` package, version 48 or later. See
   [Cryptographic profile](#cryptographic-profile-cnsa-20).
 
 ## Quick start
@@ -145,7 +145,7 @@ lives.
 | Telemetry / diagnostics / remote rollouts | 010 | `DisableTelemetry`, `DisableFirefoxStudies`, `DisableRemoteImprovements`, `DisableFeedbackCommands` | `datareporting.policy.dataSubmissionEnabled`, `datareporting.healthreport.uploadEnabled`, `toolkit.telemetry.enabled`, `toolkit.telemetry.unified`, `app.normandy.enabled`, `app.shield.optoutstudies.enabled`, `nimbus.rollouts.enabled` |
 | Extensions (loading + install) | 011 | `ExtensionSettings: {* blocked}`, `DisableSystemAddonUpdate` | `xpinstall.enabled` |
 | Proxy TLS SPKI pinning | 012 | — | `network.http.http3.enable` (the pin is not checked on HTTP/3 connections, so HTTP/3 is off) |
-| ML-KEM-1024 key exchange with a proxy (the proxy enforces the rest of the TLS profile) | 027 | — | — |
+| CNSA 2.0 TLS to proxy hosts (TLS 1.3, `TLS_AES_256_GCM_SHA384`, `SecP384r1MLKEM1024`) | 027 | — | — |
 | Sync / Firefox Accounts | 013 | `DisableFirefoxAccounts` | `identity.fxaccounts.enabled` (covered by policy) |
 | Site whitelist / blacklist | 014 | — | — |
 | Argv + env-var stripping | 015 | — | — |
@@ -183,7 +183,7 @@ compile-time switches and the baked-in bookmarks:
   (patch 014).
 - `site_blacklist` — used only when whitelist is empty.
 - `proxies` — the attestation proxies this build talks to, one entry per
-  partner application (patches 006 + 012).  See
+  partner application (patches 006, 012, 024, and 027).  See
   [Attestation proxies](#attestation-proxies-site-configjson) below.
 - `bookmarks` — curated shortcuts shown as tiles on the custom new-tab and home
   page (patch 018; the home button and startup page are pointed at
@@ -220,39 +220,42 @@ to hash. Nothing negotiates down, and no setting restores the P-256 / AES-128 /
 SHA-256 formats of earlier builds: a browser and a proxy from different sides
 of that change refuse each other.
 
-For TLS, the proxy is the enforcing side. Its listener refuses every protocol
-version, cipher suite and key-exchange group outside the profile, whatever a
-client offers, so the browser carries no TLS restrictions of its own. It adds
-the one thing the proxy cannot do for it: offering the ML-KEM-1024 group, which
-Firefox does not have in its list. What else the browser offers cannot be used
-against a proxy connection: the proxy never selects it, TLS 1.3 signs the
-negotiation, and the pin authenticates the proxy.
+For TLS, both sides enforce the profile on proxy connections: the proxy's
+listener refuses every protocol version, cipher suite and key-exchange group
+outside the profile, and patch 027 restricts proxy-host sockets in the browser
+to TLS 1.3, `TLS_AES_256_GCM_SHA384`, and `SecP384r1MLKEM1024` (with patch 012
+blocking cross-host HTTP/2 coalescing onto or from proxy hosts). Allowed sites
+that are not behind a proxy keep stock Firefox TLS defaults.
 
 | Where | What is used |
 |---|---|
 | Attestation token (patch 006, `proxy/src/attest.rs`) | ML-KEM-1024 encapsulation to the proxy's key, HKDF-SHA-384, AES-256-GCM. The request body is bound by its SHA-384. |
-| Proxy TLS pin (patch 012) | SHA-384 of the certificate's SubjectPublicKeyInfo |
-| Browser TLS to a proxy host (patch 027) | Key exchange `SecP384r1MLKEM1024` (ML-KEM-1024 combined with ECDH P-384), the only group offered. Versions and cipher suites are Firefox's defaults; the listener below picks TLS 1.3 and `TLS_AES_256_GCM_SHA384` from them. |
+| Proxy TLS pin (patch 012) | SHA-384 of the certificate's SubjectPublicKeyInfo (cross-host HTTP/2 coalescing blocked for proxy hosts) |
+| Browser TLS to a proxy host (patch 027) | TLS 1.3 only, `TLS_AES_256_GCM_SHA384`, and key exchange `SecP384r1MLKEM1024` (ML-KEM-1024 combined with ECDH P-384). Non-proxy hosts keep Firefox's defaults. |
 | Proxy listener (`proxy/src/listener_tls.rs`) | TLS 1.3 only, `TLS_AES_256_GCM_SHA384`, key exchange `SecP384r1MLKEM1024` or `MLKEM1024` and nothing else, handshake signatures over SHA-384, no session tickets |
 | Proxy to upstream (`upstream_tls_profile`) | `cnsa2` by default: the listener's requirements, applied to the upstream |
 | Certificates written by `scripts/gen-*.sh` | RSA-4096 keys, signed over SHA-384 |
 
 What it does not cover:
 
-- **Certificates are the issuing CA's.** The browser and the proxy verify
-  chains with whatever keys and signature algorithms the deployment's CAs
-  issue; nothing here rejects a certificate for being RSA-2048 or signed over
-  SHA-256. ML-DSA-87 certificates are not used anywhere: the NSS in this
-  Firefox ESR cannot verify one, so the browser could not connect to a proxy
-  presenting it.
+- **Certificates are the issuing CA's — with an RFC 8446 caveat.** Chain
+  verification does not reject RSA-2048 or SHA-256-signed certificates, but
+  because the listener sends no separate `signature_algorithms_cert`, strict
+  TLS 1.3 clients (such as Java JSSE or Windows Schannel) also filter their
+  mTLS client certificate's CA signature against `tls_signature_algorithms`
+  (OpenSSL/curl/Python and Firefox/NSS do not). Adding
+  `ecdsa_secp256r1_sha256` or `rsa_pss_*_sha256` also allows those algorithms
+  for handshake signing. ML-DSA-87 certificates are not used anywhere: the NSS
+  in this Firefox ESR cannot verify one, so the browser could not connect to a
+  proxy presenting it.
 - **The handshake signature follows the certificate's key.** The listener
   signs, and has `[mtls]` clients sign, over SHA-384. RSA and ECDSA P-384 keys
   can; ECDSA P-256 and Ed25519 keys cannot, and need
   `[proxy].tls_signature_algorithms` widened (below).
 - **Hosts that are not behind a proxy.** An allowed site that no proxy fronts
   is reached with stock Firefox TLS: whatever versions, cipher suites and
-  groups Firefox and the site agree on. The profile is enforced by the proxy's
-  listener, so it covers proxied traffic and nothing else.
+  groups Firefox and the site agree on. Both patch 027 and the proxy's
+  listener apply only to proxied traffic.
 - **HTTP/3.** It is locked off (`network.http.http3.enable`). The proxy does
   not serve it, and the TLS pin of patch 012 is not checked on HTTP/3
   connections.
@@ -268,10 +271,13 @@ A deployment normally fronts several partner applications, each behind its
 **own** attestation proxy with its own attestation keypair and TLS cert — no
 partner should be able to verify another partner's tokens.  The `proxies`
 array is the build-time map from *domains* to *the proxy that fronts them*,
-and it drives both compile-time proxy features at once:
+and it drives all four compile-time proxy features at once:
 
-- the attestation public key used to encrypt a request's token (patch 006), and
-- the TLS SPKI pin enforced when connecting to those domains (patch 012).
+- the attestation public key used to encrypt a request's token (patch 006),
+- the TLS SPKI pin and HTTP/2 coalescing block for those domains (patch 012),
+- the Windows machine-certificate header scoping (patch 024), and
+- browser TLS 1.3 / `TLS_AES_256_GCM_SHA384` / `SecP384r1MLKEM1024` enforcement
+  on those domains (patch 027).
 
 ```json
 "proxies": [
@@ -410,9 +416,9 @@ relax them: TLS 1.3, `TLS_AES_256_GCM_SHA384`, and an ML-KEM-1024 key exchange
 offers less fails the handshake. That includes a stock browser, anything built
 on OpenSSL older than 3.5, and newer clients left at their default groups. A
 client that offers more, such as older versions or other cipher suites and
-groups beside these, is held to the same parameters. This is where the TLS
-profile is enforced; DenBrowser itself does not restrict what it offers beyond
-the key-exchange group.
+groups beside these, is held to the same parameters. DenBrowser also restricts
+proxy-host sockets to TLS 1.3, `TLS_AES_256_GCM_SHA384`, and
+`SecP384r1MLKEM1024` (patch 027).
 
 The one parameter that depends on the deployment is the handshake signature,
 because the algorithm follows from the key in a certificate. The listener
@@ -430,9 +436,12 @@ start when that list leaves out the algorithm its own key needs:
 tls_signature_algorithms = "mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:ecdsa_secp256r1_sha256"
 ```
 
-This governs the signature made during the handshake only. The keys and
-signatures inside a certificate chain are verified as before, against whatever
-the CA issued.
+This governs the signature made during the handshake. Under RFC 8446 §4.2.3,
+when no separate `signature_algorithms_cert` is sent, strict TLS 1.3 clients
+(such as Java JSSE or Windows Schannel) also check their mTLS client
+certificate's CA signature against this list; OpenSSL/curl/Python and
+Firefox/NSS do not. Note that adding `ecdsa_secp256r1_sha256` or
+`rsa_pss_*_sha256` also allows those algorithms for handshake signing.
 
 **Upstream TLS profile** (`upstream_tls_profile`) holds the connection to the
 upstream to a profile as well:
@@ -452,6 +461,15 @@ answered `502`, the audit record is a failed `forward` with upstream error
 or later meets `cnsa2` once it is told to offer the group; for nginx that is
 `ssl_ecdh_curve SecP384r1MLKEM1024:MLKEM1024;` (a complete example is
 `test/minimal-proxy-stack/nginx.conf`).
+
+Under `cnsa2` and `cnsa1`, the proxy speaks HTTP/1.1 to the upstream so a
+rejected connection is dropped immediately rather than returned to Pingora
+0.9.1's HTTP/2 idle pool. Because Pingora 0.9.1 does not expose pre-handshake
+`min_proto_version` or `cipher_list` per peer, an upstream trusted by
+`upstream_ca` (or any server under `--insecure-upstream`) that selects TLS 1.2
+static RSA can still elicit a cleartext TLS 1.2 client certificate and
+`CertificateVerify` when `upstream_present_tls_cert = true` before the
+post-handshake check rejects the connection.
 
 No profile covers the signature algorithm of the upstream's handshake. The
 proxy's TLS library offers a fixed list that prefers SHA-256, so an upstream
@@ -523,7 +541,9 @@ upstream_present_tls_cert = true
 - The whole chain in `tls_cert` is sent, leaf first, with the key loaded once at
   startup (passphrase included); restart the proxy after replacing either file.
 - The upstream must trust the issuing CA for client certificates, and the
-  certificate must allow that use. One whose `extendedKeyUsage` lists only
+  certificate must allow that use. Because Pingora uses a fixed upstream
+  signature-algorithm list, only RSA and ECDSA P-256/P-384/P-521 listener keys
+  are supported with `upstream_present_tls_cert`. One whose `extendedKeyUsage` lists only
   `serverAuth`, as web-server certificates often do, is refused by an
   OpenSSL-based upstream: it logs `unsuitable certificate purpose` and the proxy
   logs TLS alert 43, `unsupported certificate`. The proxy warns at startup when
@@ -1046,13 +1066,13 @@ for navigation.
 | 003 | `restrict-clipboard` | Block clipboard read/write and drag-to-copy everywhere while retaining trusted internal tab transport for reordering; blocked drags complete Firefox's normal session cleanup, and native tab payloads contain no page URL. Includes an optional in-process clipboard for `clipboard_sites` and non-modal feedback for blocked user copy attempts. `paste` events are still dispatched so editors that handle pasting themselves keep working. |
 | 004 | `restrict-downloads` | Cancel every file-save path before persistence or picker state is created; own the shared, deduplicated four-second notification bar for blocked save, print, copy, and DevTools actions. |
 | 005 | `disable-printing` | Compile printing out with Firefox's real `--disable-printing` option and retain eight source-level enforcement layers for custom printing-enabled builds, with feedback before dialog, clone, service, or IPC initialization. |
-| 006 | `attest-requests` | Inject per-request attestation headers into outbound HTTP/HTTPS requests for the Pingora proxy to verify: a token encrypted to the proxy's ML-KEM-1024 key (HKDF-SHA-384, AES-256-GCM) that binds nonce + ts + host + method + path + SHA-384 body hash.  Carries a build-time table of N proxies (domains → attestation key + TLS pin, generated from `site-config.json`'s `proxies`) and attests with the key of the proxy claiming the request's host; hosts no proxy claims are left untouched. |
+| 006 | `attest-requests` | Inject per-request attestation headers into outbound HTTPS requests for the Pingora proxy to verify: a token encrypted to the proxy's ML-KEM-1024 key (HKDF-SHA-384, AES-256-GCM) that binds nonce + ts + host + method + path + SHA-384 body hash.  Carries a build-time table of N proxies (domains → attestation key + TLS pin, generated from `site-config.json`'s `proxies`) and attests with the key of the proxy claiming the request's host; hosts no proxy claims are left untouched. |
 | 007 | `ramdisk-profile` | **Intentionally not implemented** (STUB).  The header documents why: PBM + locked disk-cache prefs + `SanitizeOnShutdown` already keep content off disk, and the residual swap/hibernation risk needs FDE on the host — see [Deployment requirements](#deployment-requirements). |
 | 008 | `disable-devtools` | Hardcode policy backstops, guard direct loader initialization, and turn blocked keyboard shortcuts into non-modal feedback before the full DevTools loader or toolbox starts. |
 | 009 | `denbrowser-branding` | DenBrowser branding directory (icons, brand strings, Windows installer assets, Visual Elements manifest). |
 | 010 | `disable-diagnostics` | Replace `TelemetryReportingPolicy.dataSubmissionEnabled` getter with `return false`; short-circuit `TelemetryController.setupTelemetry` to a no-op. |
 | 011 | `disable-extensions` | Filter addon install locations to `SCOPE_APPLICATION` only; throw on any `AddonInstall.install()` call regardless of state. |
-| 012 | `pin-proxy-tls` | Pin each attestation proxy's TLS SPKI (sha384) into the build — the pin column of patch 006's proxy table, so every partner proxy is pinned to its own cert; abort the handshake in `AuthCertificateHook` before any application data flows if the leaf cert doesn't match. |
+| 012 | `pin-proxy-tls` | Pin each attestation proxy's TLS SPKI (sha384) into the build — the pin column of patch 006's proxy table, so every partner proxy is pinned to its own cert; abort the handshake in `AuthCertificateHook` before any application data flows if the leaf cert doesn't match. Also exports `IsProxyHost()` and blocks cross-host HTTP/2 connection coalescing in `CommonSocketControl::IsAcceptableForHost()` whenever either host belongs to the proxy table. |
 | 013 | `disable-sync` | Hardcode `WeaveService.enabled` and `FXA_ENABLED` to `false`; remove the Sync preferences pane and Synced-Tabs sidebar entries from the UI. |
 | 014 | `site-filter` | Compile-time whitelist/blacklist enforcement in `nsDocShell::InternalLoad` for the navigation error page and `nsHttpChannel::AsyncOpen` for all HTTP(S) requests; localize the "blocked page" message. |
 | 015 | `strip-blocked-args` | Strip security-sensitive CLI flags (`--profile`, `--marionette`, `--remote-debugging-port`, `--screenshot`, `--headless`, `--safe-mode`, `--jsdebugger`, …) **and** environment variables (`MOZ_LOG`, `SSLKEYLOGFILE`, `MOZ_DISABLE_*_SANDBOX`, `MOZ_PROFILER_STARTUP*`, `MOZ_CRASHREPORTER*`, …) from the process before any Firefox code reads them.  Also unwraps registered `den:` links to the http(s) URL they carry (see [`den:` links](#opening-links-from-other-applications-den-links)).  Regenerate per-ESR via `scripts/gen-015-patch.sh`. |
@@ -1066,6 +1086,6 @@ for navigation.
 | 024 | `windows-machine-certificate-header` | Read the current workstation certificate's public DER from the Windows managed/ordinary Personal stores, require its CN to match the local Windows hostname, and attach it as `X-DenBrowser-Machine-Cert` only on requests claimed by the attestation proxy table. Caller-supplied values are stripped to prevent spoofing and redirect leakage; no private key is opened. |
 | 025 | `protect-process-memory` | Give the main browser and Firefox-owned Windows children a protected creation-time DACL that denies ordinary same-user `PROCESS_VM_READ`, DACL rewrite, and owner rewrite opens while preserving Firefox broker IPC. Blocks Task Manager/ordinary external minidumps; custom handle duplication, creator handles, enabled debug privilege, and kernel access remain out of scope. Skipped in `--dev` builds, which skip 015 that it builds on. |
 | 026 | `restrict-remote-commands` | Hold command lines that reach a running browser through its remote window (`WM_COPYDATA`, which any same-user process can send) to the launcher's grammar: the binary alone or `-osint -url http(s)://…`, checked with patch 015's URL rules. Legacy v2 messages and every other flag (`-new-window`, `-chrome`, `-file`, …) are refused, and the sender's working directory is ignored. Synthetic input, UI Automation, and a same-user process impersonating the remote window remain out of scope. Skipped in `--dev` builds, which skip 015 that it builds on. |
-| 027 | `cnsa-tls-groups` | On connections to hosts in the proxy table, offer `SecP384r1MLKEM1024` (ML-KEM-1024 with ECDH P-384) as the only TLS key-exchange group. It is the group the DenBrowser proxy requires, and Firefox's compiled-in list does not contain it, so a stock build cannot connect to a proxy. Connections to every other host keep Firefox's own groups, and TLS versions and cipher suites are not restricted in the browser at all: the proxy's listener enforces them. Builds on 006's proxy table and applies only on top of 012. Applied in `--dev` builds too. |
+| 027 | `cnsa-tls-groups` | On connections to hosts in the proxy table (`denbrowser::IsProxyHost`), force TLS 1.3 only (skipping `BE_CONSERVATIVE`, max-version flags, and TLS-intolerance downgrades), restrict TLS 1.3 cipher suites to `TLS_AES_256_GCM_SHA384`, and offer `SecP384r1MLKEM1024` as the sole named group and key share. Connections to every other host keep stock Firefox TLS defaults. Builds on 006 and 012. Applied in `--dev` builds too. |
 
 ---

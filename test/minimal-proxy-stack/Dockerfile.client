@@ -1,8 +1,5 @@
-# The roundtrip client has to offer the proxy an ML-KEM-1024 TLS key exchange
-# and mint ML-KEM-1024 attestation tokens. That takes OpenSSL 3.5 or later under
-# both Python's ssl module and curl, which Debian 13 (trixie) provides, and
-# `cryptography` 47 or later, which Debian does not package yet and so comes
-# from PyPI into a virtual environment.
+# Debian 13 provides OpenSSL 3.5+ for Python ssl and curl; cryptography>=48
+# (for ML-KEM-1024) comes from PyPI.
 FROM debian:trixie-slim
 
 RUN apt-get update \
@@ -13,7 +10,7 @@ RUN apt-get update \
         python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir "cryptography>=47" requests \
+    && /opt/venv/bin/pip install --no-cache-dir "cryptography>=48" requests \
     && groupadd --system --gid 10002 testclient \
     && useradd --system --uid 10002 --gid testclient --no-create-home testclient
 

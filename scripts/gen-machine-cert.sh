@@ -57,18 +57,36 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 BUILD_DIR="$ROOT_DIR/build"
 
+OPENSSL="${OPENSSL:-openssl}"
 # The CN *is* the hostname the proxy will resolve, so default to this machine's.
-CN="$(hostname)"
+CN="$(hostname | tr -d '\r')"
 CA_CN="DenBrowser Test Machine CA"
 DAYS=3650
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --cn)    CN="$2";    shift 2 ;;
-        --ca-cn) CA_CN="$2"; shift 2 ;;
-        --days)  DAYS="$2";  shift 2 ;;
+        --cn)    CN="${2:?--cn requires a value}";       shift 2 ;;
+        --ca-cn) CA_CN="${2:?--ca-cn requires a value}"; shift 2 ;;
+        --days)  DAYS="${2:?--days requires a value}";   shift 2 ;;
+        -h|--help)
+            echo "Usage: $0 [--cn CN] [--ca-cn CA_CN] [--days DAYS]"
+            exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 1 ;;
     esac
+done
+
+for pair in "--cn:$CN" "--ca-cn:$CA_CN"; do
+    label="${pair%%:*}"
+    val="${pair#*:}"
+    if [[ -z "$val" || "$val" == */* || "$val" == *,* || "$val" == *+* || "$val" == *\\* \
+          || "$val" == *#* || "$val" == *=* || "$val" =~ [[:cntrl:]] ]]; then
+        echo "[gen-machine-cert] ERROR: invalid $label value: $val" >&2
+        exit 1
+    fi
+    if [[ "$label" == "--cn" && "$val" =~ [[:space:]] ]]; then
+        echo "[gen-machine-cert] ERROR: invalid $label value (whitespace not allowed): $val" >&2
+        exit 1
+    fi
 done
 
 # The proxy lowercases the CN before matching allowed_hostnames and before
@@ -77,16 +95,15 @@ done
 CN="$(printf '%s' "$CN" | tr '[:upper:]' '[:lower:]')"
 
 mkdir -p "$BUILD_DIR"
-# Operate from inside build/ so every openssl file argument is a bare filename
-# (see the MSYS_NO_PATHCONV note above).  Paths shown to the user stay
-# repo-root-relative ("build/...") since that is where the test commands run.
-cd "$BUILD_DIR"
+TMP_DIR="$(umask 077 && mktemp -d "$BUILD_DIR/.gen-machine-cert.XXXXXX")"
+trap 'rm -rf "$TMP_DIR"' EXIT
+cd "$TMP_DIR"
 
 # ── 1. CA keypair + self-signed CA cert ──────────────────────────────────────
 echo "[gen-machine-cert] Generating machine CA (CN=$CA_CN, ${DAYS}d)..."
-openssl genrsa -out machine-ca.key 4096
+(umask 077 && "$OPENSSL" genrsa -out machine-ca.key 4096)
 chmod 600 machine-ca.key
-openssl req -x509 -new -key machine-ca.key -sha384 -days "$DAYS" \
+"$OPENSSL" req -x509 -new -key machine-ca.key -sha384 -days "$DAYS" \
     -subj "/CN=$CA_CN" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -94,24 +111,29 @@ openssl req -x509 -new -key machine-ca.key -sha384 -days "$DAYS" \
 
 # ── 2. Machine keypair + CSR ─────────────────────────────────────────────────
 echo "[gen-machine-cert] Generating machine cert (CN=$CN, ${DAYS}d)..."
-openssl genrsa -out machine-cert.key 4096
+(umask 077 && "$OPENSSL" genrsa -out machine-cert.key 4096)
 chmod 600 machine-cert.key
-openssl req -new -key machine-cert.key -sha384 -subj "/CN=$CN" -out machine-cert.csr
+"$OPENSSL" req -new -key machine-cert.key -sha384 -subj "/CN=$CN" -out machine-cert.csr
 
 # ── 3. Sign the machine cert with the CA ─────────────────────────────────────
 # No clientAuth EKU: this certificate is carried in a header, never presented in
 # a TLS handshake.  A matching SAN DNS entry keeps the subject readable by the
 # same extraction the mTLS layer uses.  A real temp extfile (not process
 # substitution) keeps this working under Git Bash on Windows.
-printf 'keyUsage=critical,digitalSignature\nsubjectAltName=DNS:%s\n' "$CN" > machine-cert.ext
-openssl x509 -req -in machine-cert.csr -CA machine-ca.crt -CAkey machine-ca.key \
+if [[ "$CN" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || ( "$CN" =~ ^[0-9a-fA-F:]+$ && "$CN" == *:*:* ) ]]; then
+    printf 'keyUsage=critical,digitalSignature\nsubjectAltName=IP:%s\n' "$CN" > machine-cert.ext
+else
+    printf 'keyUsage=critical,digitalSignature\nsubjectAltName=DNS:%s\n' "$CN" > machine-cert.ext
+fi
+"$OPENSSL" x509 -req -in machine-cert.csr -CA machine-ca.crt -CAkey machine-ca.key \
     -CAcreateserial -sha384 -days "$DAYS" \
     -extfile machine-cert.ext \
     -out machine-cert.crt
-rm -f machine-cert.csr machine-cert.ext
 
-cat machine-cert.crt machine-cert.key > machine-cert.pem
-chmod 600 machine-cert.pem
+(umask 077 && cat machine-cert.crt machine-cert.key > machine-cert.pem)
+chmod 600 machine-ca.key machine-cert.key machine-cert.pem
+chmod 644 machine-ca.crt machine-cert.crt
+mv -f machine-ca.key machine-ca.crt machine-cert.key machine-cert.crt machine-cert.pem "$BUILD_DIR/"
 
 # ── 4. Summary ────────────────────────────────────────────────────────────────
 cat <<EOF

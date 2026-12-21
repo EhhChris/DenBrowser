@@ -5,7 +5,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # PATCH: 006-attest-requests  (v3 — CNSA 2.0 primitives; nonce + body binding;
 #        multi-proxy)
 #
-# PURPOSE: Attach a per-request encrypted attestation token to outbound HTTP(S)
+# PURPOSE: Attach a per-request encrypted attestation token to outbound HTTPS
 #          requests bound for a DenBrowser proxy (Pingora-based; see proxy/)
 #          so the proxy can attempt to verify that traffic originated from a
 #          genuine DenBrowser browser build, *and* that the captured headers
@@ -110,13 +110,8 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #     8. AES-256-GCM-Encrypt(K_enc, IV, plaintext) → ciphertext || 16-byte tag.
 #     9. token = base64( kem_ct(1568) || IV(12) || ciphertext_and_tag )
 #
-#   The token is about 1.8 KB raw (2.4 KB of base64) per request, up from
-#   roughly 0.3 KB with the P-256 scheme this replaces: the ML-KEM-1024
-#   ciphertext is 1568 bytes where an ephemeral P-256 point was 65.
-#
-#   There is no version negotiation and no fallback.  The proxy accepts only
-#   this format, and the browser refuses to use an embedded key that is not
-#   ML-KEM-1024, so a build and a proxy that disagree fail closed (403).
+#   Token size is ~1.8 KB raw (~2.4 KB base64), dominated by the 1568-byte
+#   ML-KEM-1024 ciphertext. There is no version negotiation or fallback.
 #
 #   Headers added:
 #     X-DenBrowser-Ts:    Unix timestamp, whole seconds.
@@ -127,11 +122,8 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #     1. Read X-DenBrowser-Ts; reject (403) if |now – ts| > 30 s.
 #     2. Decode X-DenBrowser-Nonce; reject if length ≠ 16 bytes.
 #     3. Peek the per-nonce replay cache; reject (403) if already present.
-#     4. Decode token, ML-KEM-1024 decapsulation + HKDF-SHA-384, AES-256-GCM
-#        decrypt.  A token minted for a different partner's proxy simply fails
-#        to decrypt here — each proxy only holds its own private key, and
-#        ML-KEM decapsulation of a foreign ciphertext yields an unrelated
-#        secret, so the GCM tag does not verify.
+#     4. Decode token, ML-KEM-1024 decapsulate + HKDF-SHA-384, AES-256-GCM
+#        decrypt. Foreign ciphertexts yield an unrelated secret and fail GCM.
 #     5. Compare every plaintext field (prefix, nonce, ts, host, method, path)
 #        against the request the proxy actually received.  Reject on mismatch.
 #     6. If the body_hash field is a hash: buffer the request body, hash it,
@@ -149,7 +141,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   different bodies, and different endpoints.
 #
 #   v2 bound  (nonce, ts, host, method, path, body_hash)  inside the
-#   GCM-authenticated plaintext, *and* the proxy maintains a per-nonce LRU
+#   GCM-authenticated plaintext, *and* the proxy maintains a per-nonce TTL replay cache
 #   keyed by the 16 random bytes that survives for slightly longer than the
 #   drift window.  v3 keeps that binding and the replay cache exactly as they
 #   were; it changes only the primitives underneath (see above).  As a result:
@@ -169,10 +161,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # FILES MODIFIED:
 #   security/nss.symbols
-#       — export PK11_Encapsulate.  Where Firefox folds NSS into one library
-#         (Windows, macOS, Android) only the symbols listed there are exported,
-#         and nothing else in Gecko calls the ML-KEM encapsulation entry point,
-#         so without this line libxul fails to link.
+#       — export PK11_Encapsulate for folded NSS builds (Windows/macOS/Android).
 #   netwerk/protocol/http/nsHttpChannel.cpp
 #       — include DenBrowserAttest.h, call denbrowser::AddAttestHeaders() at
 #         end of SetupChannelForTransaction() before return NS_OK,
@@ -184,10 +173,10 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 diff --git a/netwerk/base/DenBrowserAttest.cpp b/netwerk/base/DenBrowserAttest.cpp
 new file mode 100644
-index 000000000000..1bed765a5012
+index 000000000000..9a5d092f5ed6
 --- /dev/null
 +++ b/netwerk/base/DenBrowserAttest.cpp
-@@ -0,0 +1,570 @@
+@@ -0,0 +1,601 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -195,7 +184,7 @@ index 000000000000..1bed765a5012
 +// DenBrowser per-request attestation header injector — v3 protocol
 +// (ML-KEM-1024 key encapsulation, HKDF-SHA-384, AES-256-GCM).
 +//
-+// Adds three HTTP headers to every outbound HTTP/HTTPS request:
++// Adds three HTTP headers to outbound HTTPS requests:
 +//
 +//   X-DenBrowser-Ts:    current Unix timestamp (seconds, decimal string).
 +//   X-DenBrowser-Nonce: base64( 16 random bytes ), fresh per request.
@@ -206,10 +195,8 @@ index 000000000000..1bed765a5012
 +//
 +//   "denbrowser-attest:v3\n<nonce_b64>\n<ts>\n<host>\n<method>\n<path>\n<sha384_hex>"
 +//
-+// kem_ct is an ML-KEM-1024 (FIPS 203) ciphertext encapsulated against the
-+// proxy's public key.  The AES-256 key is HKDF-SHA-384 of the encapsulated
-+// shared secret, so only the holder of that proxy's private key can derive it.
-+// Every primitive is at the CNSA 2.0 level; the proxy accepts no older format.
++// kem_ct is ML-KEM-1024 (FIPS 203); the AES-256 key is HKDF-SHA-384 of its
++// shared secret. CNSA 2.0 throughout; no older format is accepted.
 +//
 +// Replaying the captured (Ts, Nonce, Token) triple in a different request
 +// now fails because:
@@ -249,6 +236,8 @@ index 000000000000..1bed765a5012
 +#include "secasn1.h"
 +#include "secitem.h"
 +
++#include <algorithm>
++#include <cstdint>
 +#include <iterator>  // std::size
 +
 +namespace denbrowser {
@@ -341,12 +330,25 @@ index 000000000000..1bed765a5012
 +// filter (patch 014) applies, so one deployment's domain lists behave
 +// identically wherever they appear.
 +static bool ProxyHostMatch(const nsACString& aHost, const char* aPat) {
-+  nsDependentCString pat(aPat);
-+  if (aHost.Equals(pat)) return true;
++  if (!aPat) return false;
++  size_t hostLen = aHost.Length();
++  while (hostLen > 0 && aHost.CharAt(hostLen - 1) == '.') {
++    --hostLen;
++  }
++  nsDependentCString rawPat(aPat);
++  size_t patLen = rawPat.Length();
++  while (patLen > 0 && rawPat.CharAt(patLen - 1) == '.') {
++    --patLen;
++  }
++  if (hostLen == 0 || patLen == 0) return false;
++  const auto host = Substring(aHost, 0, hostLen);
++  const auto pat = Substring(rawPat, 0, patLen);
++  if (host.Equals(pat, nsCaseInsensitiveCStringComparator)) return true;
 +  // Subdomain match: host must end with "." + pattern.
-+  if (aHost.Length() > pat.Length() + 1) {
-+    return aHost.CharAt(aHost.Length() - pat.Length() - 1) == '.' &&
-+           Substring(aHost, aHost.Length() - pat.Length()).Equals(pat);
++  if (hostLen > patLen + 1) {
++    return host.CharAt(hostLen - patLen - 1) == '.' &&
++           Substring(host, hostLen - patLen)
++               .Equals(pat, nsCaseInsensitiveCStringComparator);
 +  }
 +  return false;
 +}
@@ -370,24 +372,12 @@ index 000000000000..1bed765a5012
 +static SECKEYPublicKey* sProxyPubKeys[kDenProxySlots];
 +static bool sKeysLoaded = false;
 +
-+// Import every configured proxy's public key, once per process.  Called before
-+// the host lookup so an unconfigured build says so on its first request, when
-+// no lookup could ever match.  An entry whose DER fails to import is skipped
-+// rather than fatal: one bad key in the table must not take down attestation
-+// for the other partners' proxies.
-+static void EnsureProxyKeysLoaded() {
-+  mozilla::StaticMutexAutoLock lock(sKeyMutex);
++// Import configured proxy public keys once per process; skip bad entries so
++// one broken key does not disable attestation for other proxies.
++static void EnsureProxyKeysLoadedLocked(
++    const mozilla::StaticMutexAutoLock& aLock) {
 +  if (sKeysLoaded) return;
 +  sKeysLoaded = true;
-+
-+  if (!kDenProxies[0].mName) {
-+    MOZ_LOG(sLog, mozilla::LogLevel::Warning,
-+            ("DenBrowserAttest: no proxies configured — request attestation "
-+             "is DISABLED.  Add a \"proxies\" entry to "
-+             "config/site-config.json (see scripts/gen-attest-key.sh) and "
-+             "rebuild."));
-+    return;
-+  }
 +
 +  for (size_t i = 0; kDenProxies[i].mName; ++i) {
 +    const DenProxyEntry& entry = kDenProxies[i];
@@ -424,11 +414,7 @@ index 000000000000..1bed765a5012
 +      continue;
 +    }
 +
-+    // ML-KEM-1024 is the only key this protocol version encapsulates to.  Any
-+    // other key (a P-256 key left over from an older site-config, a smaller
-+    // ML-KEM parameter set) is refused rather than used: that proxy's traffic
-+    // then goes out unattested and the proxy rejects it, which is loud, where
-+    // attesting at a lower strength than the deployment asked for is silent.
++    // Refuse anything other than ML-KEM-1024 so weaker keys fail loudly at the proxy.
 +    if (key->keyType != kyberKey || key->u.kyber.params != params_ml_kem1024 ||
 +        key->u.kyber.publicValue.len != MLKEM1024_PUBLIC_KEY_BYTES) {
 +      MOZ_LOG(sLog, mozilla::LogLevel::Error,
@@ -445,11 +431,11 @@ index 000000000000..1bed765a5012
 +
 +// The public key of proxy aIndex, or nullptr when that entry has no usable one.
 +static SECKEYPublicKey* GetProxyPublicKey(int32_t aIndex) {
-+  EnsureProxyKeysLoaded();
 +  if (aIndex < 0 || static_cast<size_t>(aIndex) >= kDenProxySlots) {
 +    return nullptr;
 +  }
 +  mozilla::StaticMutexAutoLock lock(sKeyMutex);
++  EnsureProxyKeysLoadedLocked(lock);
 +  return sProxyPubKeys[aIndex];
 +}
 +
@@ -460,27 +446,34 @@ index 000000000000..1bed765a5012
 +// clone, read, or hash failures are returned to the caller rather than silently
 +// producing a digest for a partial body.
 +
-+static nsresult HashBody(nsIInputStream* aUploadStream, nsACString& aHexHash) {
++static nsresult HashBody(nsIInputStream* aUploadStream, uint64_t aUploadLength,
++                         nsACString& aHexHash) {
 +  nsCOMPtr<nsICryptoHash> hasher =
 +      do_CreateInstance("@mozilla.org/security/hash;1");
 +  if (!hasher) return NS_ERROR_FAILURE;
 +  nsresult rv = hasher->Init(nsICryptoHash::SHA384);
 +  NS_ENSURE_SUCCESS(rv, rv);
 +
-+  if (aUploadStream) {
++  if (aUploadStream && aUploadLength > 0) {
 +    nsCOMPtr<nsIInputStream> clone;
 +    rv = NS_CloneInputStream(aUploadStream, getter_AddRefs(clone));
 +    NS_ENSURE_SUCCESS(rv, rv);
 +
 +    char buf[4096];
-+    while (true) {
++    uint64_t remaining = aUploadLength;
++    while (remaining > 0) {
++      uint32_t toRead = static_cast<uint32_t>(
++          std::min<uint64_t>(sizeof(buf), remaining));
 +      uint32_t read = 0;
-+      rv = clone->Read(buf, sizeof(buf), &read);
++      rv = clone->Read(buf, toRead, &read);
 +      NS_ENSURE_SUCCESS(rv, rv);
-+      if (read == 0) break;
++      if (read == 0) {
++        return NS_ERROR_UNEXPECTED;
++      }
 +
 +      rv = hasher->Update(reinterpret_cast<uint8_t*>(buf), read);
 +      NS_ENSURE_SUCCESS(rv, rv);
++      remaining -= read;
 +    }
 +  }
 +
@@ -517,7 +510,7 @@ index 000000000000..1bed765a5012
 +// actual upload still needs to send).
 +static bool ShouldSkipBodyHash(nsIInputStream* aUploadStream,
 +                               uint64_t aUploadLength) {
-+  if (!aUploadStream) {
++  if (!aUploadStream || aUploadLength == 0) {
 +    return false;  // No body: sha384("") is correct and trivial to bind.
 +  }
 +
@@ -543,15 +536,36 @@ index 000000000000..1bed765a5012
 +                          uint64_t aUploadLength) {
 +  MOZ_ASSERT(aURI);
 +
-+  // Import the configured keys (once per process) before anything else, so an
-+  // unconfigured build logs that attestation is off even though the host
-+  // lookup below can never match.
-+  EnsureProxyKeysLoaded();
++  // Clear attestation headers up front so page JS cannot spoof them and
++  // redirects or early returns cannot leak stale headers.
++  (void)aHead.ClearHeader(
++      mozilla::net::nsHttp::ResolveAtom("X-DenBrowser-Ts"_ns));
++  (void)aHead.ClearHeader(
++      mozilla::net::nsHttp::ResolveAtom("X-DenBrowser-Nonce"_ns));
++  (void)aHead.ClearHeader(
++      mozilla::net::nsHttp::ResolveAtom("X-DenBrowser-Token"_ns));
 +
-+  // ── 1. Host ──────────────────────────────────────────────────────────────
-+  // Non-HTTP resources (about:, data:, blob:, …) have no host; skip them.
-+  // GetAsciiHost is already lowercase punycode, matching the domain form
-+  // build.sh writes into the proxy table.
++  if (!kDenProxies[0].mName) {
++    static bool sWarnedUnconfigured = false;
++    mozilla::StaticMutexAutoLock lock(sKeyMutex);
++    if (!sWarnedUnconfigured) {
++      sWarnedUnconfigured = true;
++      MOZ_LOG(sLog, mozilla::LogLevel::Warning,
++              ("DenBrowserAttest: no proxies configured — request attestation "
++               "is DISABLED.  Add a \"proxies\" entry to "
++               "config/site-config.json (see scripts/gen-attest-key.sh) and "
++               "rebuild."));
++    }
++    return NS_OK;
++  }
++
++  // ── 1. Scheme & Host ─────────────────────────────────────────────────────
++  // Only attest over HTTPS; never send attestation tokens or machine certs in
++  // cleartext over http:// (or non-HTTP schemes like about:, data:, blob:).
++  bool isHttps = false;
++  if (NS_FAILED(aURI->SchemeIs("https", &isHttps)) || !isHttps) {
++    return NS_OK;
++  }
 +  nsAutoCString host;
 +  if (NS_FAILED(aURI->GetAsciiHost(host)) || host.IsEmpty()) {
 +    return NS_OK;
@@ -568,6 +582,13 @@ index 000000000000..1bed765a5012
 +             "unattested.",
 +             host.get()));
 +    return NS_OK;
++  }
++
++  // Ensure NSS lazy-init is complete before PK11 calls on first HTTPS request.
++  if (!EnsureNSSInitializedChromeOrContent()) {
++    MOZ_LOG(sLog, mozilla::LogLevel::Error,
++            ("DenBrowserAttest: NSS initialization failed."));
++    return NS_ERROR_FAILURE;
 +  }
 +
 +  SECKEYPublicKey* proxyPubKey = GetProxyPublicKey(proxyIndex);
@@ -587,7 +608,7 @@ index 000000000000..1bed765a5012
 +  // ── 5. Path + query (strip fragment; servers never see it) ───────────────
 +  nsAutoCString path;
 +  if (NS_FAILED(aURI->GetPathQueryRef(path))) {
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +  int32_t fragIdx = path.FindChar('#');
 +  if (fragIdx >= 0) path.Truncate(fragIdx);
@@ -598,12 +619,12 @@ index 000000000000..1bed765a5012
 +  if (PK11_GenerateRandom(nonceBytes, sizeof(nonceBytes)) != SECSuccess) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: PK11_GenerateRandom (nonce) failed."));
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +  nsAutoCString nonceB64;
 +  nsresult nsrv = mozilla::Base64Encode(
 +      reinterpret_cast<const char*>(nonceBytes), sizeof(nonceBytes), nonceB64);
-+  if (NS_FAILED(nsrv)) return NS_OK;
++  if (NS_FAILED(nsrv)) return NS_ERROR_FAILURE;
 +
 +  // ── 7. Body binding (sha384 hex, or the "unbound" sentinel) ──────────────
 +  nsAutoCString bodyHex;
@@ -613,7 +634,7 @@ index 000000000000..1bed765a5012
 +    // request_body_filter and attest.rs BodyBinding::Unbound.)
 +    bodyHex.AssignLiteral("unbound");
 +  } else {
-+    nsresult rv = HashBody(aUploadStream, bodyHex);
++    nsresult rv = HashBody(aUploadStream, aUploadLength, bodyHex);
 +    NS_ENSURE_SUCCESS(rv, rv);
 +  }
 +
@@ -633,16 +654,13 @@ index 000000000000..1bed765a5012
 +  plaintext.Append(bodyHex);
 +
 +  // ── 9. ML-KEM-1024 encapsulation against the proxy's public key ──────────
-+  // PK11_Encapsulate needs the key to live in a PKCS #11 slot, and importing
-+  // one records the slot and object handle inside the SECKEYPublicKey.  The
-+  // cached key is shared by every request on every thread, so it is never
-+  // imported itself: each request imports a private copy, and destroying the
-+  // copy releases the session object again.
++  // Import a private copy per request because PK11_ImportPublicKey mutates the
++  // SECKEYPublicKey with slot/handle state; destroying it frees the session object.
 +  UniquePK11SlotInfo slot(PK11_GetInternalSlot());
 +  if (!slot) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: PK11_GetInternalSlot failed."));
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +
 +  UniqueSECKEYPublicKey kemKey(SECKEY_CopyPublicKey(proxyPubKey));
@@ -651,12 +669,10 @@ index 000000000000..1bed765a5012
 +          CK_INVALID_HANDLE) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: importing the proxy's ML-KEM-1024 key failed."));
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +
-+  // The shared secret stays inside the token as a sensitive session key whose
-+  // only permitted use is key derivation.  kemCt is the 1568-byte ciphertext
-+  // the proxy decapsulates with its private key to arrive at the same secret.
++  // Keep the shared secret sensitive inside the token for HKDF derivation only.
 +  PK11SymKey* sharedSecretRaw = nullptr;
 +  SECItem* kemCtRaw = nullptr;
 +  SECStatus kemRv = PK11_Encapsulate(
@@ -669,7 +685,7 @@ index 000000000000..1bed765a5012
 +      kemCt->len != MLKEM1024_CIPHERTEXT_BYTES) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: ML-KEM-1024 encapsulation failed."));
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +
 +  // ── 10. HKDF-SHA-384 (RFC 5869, no salt) → 256-bit AES key ───────────────
@@ -694,7 +710,7 @@ index 000000000000..1bed765a5012
 +  if (!aesKey) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: HKDF-SHA-384 key derivation failed."));
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +
 +  // ── 11. Random 12-byte GCM IV ────────────────────────────────────────────
@@ -702,7 +718,7 @@ index 000000000000..1bed765a5012
 +  if (PK11_GenerateRandom(iv, sizeof(iv)) != SECSuccess) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: PK11_GenerateRandom (iv) failed."));
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +
 +  // ── 12. AES-256-GCM encrypt ──────────────────────────────────────────────
@@ -726,14 +742,18 @@ index 000000000000..1bed765a5012
 +      aesKey.get(), CKM_AES_GCM, &gcmParamItem, ctBuf.get(), &ctLen, ctBufLen,
 +      reinterpret_cast<const uint8_t*>(plaintext.get()), ptLen);
 +
-+  if (rv != SECSuccess) {
++  if (rv != SECSuccess || ctLen != ctBufLen) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: AES-256-GCM encrypt failed."));
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +
 +  // ── 13. Assemble token: kem_ct(1568) || IV(12) || ct+tag ─────────────────
-+  uint32_t tokenLen = kemCt->len + sizeof(iv) + ctLen;
++  if (static_cast<size_t>(kemCt->len) >
++      SIZE_MAX - sizeof(iv) - static_cast<size_t>(ctLen)) {
++    return NS_ERROR_FAILURE;
++  }
++  size_t tokenLen = static_cast<size_t>(kemCt->len) + sizeof(iv) + ctLen;
 +  mozilla::UniquePtr<uint8_t[]> tokenBuf(new uint8_t[tokenLen]);
 +  uint8_t* p = tokenBuf.get();
 +  memcpy(p, kemCt->data, kemCt->len);
@@ -747,7 +767,7 @@ index 000000000000..1bed765a5012
 +  nsrv = mozilla::Base64Encode(reinterpret_cast<const char*>(tokenBuf.get()),
 +                               tokenLen, tokenB64);
 +  if (NS_FAILED(nsrv)) {
-+    return NS_OK;
++    return NS_ERROR_FAILURE;
 +  }
 +
 +  (void)aHead.SetHeader("X-DenBrowser-Ts"_ns, tsStr, false);
@@ -760,7 +780,7 @@ index 000000000000..1bed765a5012
 +}  // namespace denbrowser
 diff --git a/netwerk/base/DenBrowserAttest.h b/netwerk/base/DenBrowserAttest.h
 new file mode 100644
-index 000000000000..8358a0e3bfa1
+index 000000000000..be2e99f83a1c
 --- /dev/null
 +++ b/netwerk/base/DenBrowserAttest.h
 @@ -0,0 +1,72 @@
@@ -783,7 +803,7 @@ index 000000000000..8358a0e3bfa1
 +
 +/**
 + * AddAttestHeaders — inject X-DenBrowser-Ts, X-DenBrowser-Nonce, and X-DenBrowser-Token
-+ * into aHead for an outbound HTTP/HTTPS request bound for a configured
++ * into aHead for an outbound HTTPS request bound for a configured
 + * attestation proxy.
 + *
 + * Called from nsHttpChannel::SetupChannelForTransaction().  The token is an
@@ -837,7 +857,7 @@ index 000000000000..8358a0e3bfa1
 +
 +#endif  // DenBrowserAttest_h__
 diff --git a/netwerk/base/moz.build b/netwerk/base/moz.build
-index 56459dca696f..baf48c8f5d46 100644
+index 56459dca696f..e9848c403e71 100644
 --- a/netwerk/base/moz.build
 +++ b/netwerk/base/moz.build
 @@ -126,6 +126,7 @@ XPIDL_SOURCES += [
@@ -848,14 +868,17 @@ index 56459dca696f..baf48c8f5d46 100644
      "netCore.h",
      "nsASocketHandler.h",
      "nsAsyncRedirectVerifyHelper.h",
-@@ -183,6 +184,7 @@ UNIFIED_SOURCES += [
-     "ContentRange.cpp",
-     "Dashboard.cpp",
-     "DefaultURI.cpp",
+@@ -254,6 +255,10 @@ UNIFIED_SOURCES += [
+     "TRRLoadInfo.cpp",
+ ]
+ 
++SOURCES += [
 +    "DenBrowserAttest.cpp",
-     "EventTokenBucket.cpp",
-     "ExecuteIfOnMainThreadEventTarget.cpp",
-     "InterceptionInfo.cpp",
++]
++
+ if CONFIG["FUZZING"]:
+     SOURCES += [
+         "FuzzyLayer.cpp",
 diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
 index 9013292e7305..fdbc2a2ad1c6 100644
 --- a/netwerk/protocol/http/nsHttpChannel.cpp
