@@ -138,7 +138,7 @@ attestation failure exactly when its stage starts with `attestation_`.
 | `body_hash_mismatch` | `attestation_body` | **critical** | 403 | Body altered after it was attested. |
 | `body_read_failed` | `downstream` | low | 400 | Client didn't deliver the body. |
 | `request_malformed` | `downstream` | high | 400 | pingora refused the request after attestation passed: a `Connection` header nominating `Host` or `X-Forwarded-*`, a non-token, or ten or more names. |
-| `upstream_error` | `upstream` | medium | 502 | Upstream unreachable or failed mid-exchange. |
+| `upstream_error` | `upstream` | medium | 502 | Upstream unreachable or failed mid-exchange. The message names the error; `UpstreamTlsProfile` means the upstream's TLS connection fell outside `[proxy].upstream_tls_profile` and nothing was sent to it. |
 | `downstream_error` | `downstream` | low | — | Client disconnected mid-exchange. |
 | `internal_error` | `internal` | medium | 500 | Proxy failure; pingora logs detail as a `system` line. |
 

@@ -1,6 +1,7 @@
 //! Outbound TLS, loaded once at startup and applied to each upstream peer:
-//! which CAs authenticate the upstream, whether its hostname is checked, and
-//! whether this proxy presents a client certificate of its own.
+//! which CAs authenticate the upstream, whether its hostname is checked,
+//! whether this proxy presents a client certificate of its own, and what the
+//! connection must negotiate before a request is sent over it.
 //!
 //! A configured PEM bundle replaces Pingora's default CA store for upstream
 //! connections. An omitted bundle leaves the connector's system trust intact.
@@ -18,21 +19,89 @@
 //! take the user's private key.  So the upstream authenticates *this proxy* on
 //! every request, and learns nothing from the handshake about which user is
 //! behind it.
+//!
+//! # The TLS profile
+//!
+//! `[proxy].upstream_tls_profile` names the least the connection may
+//! negotiate (see [`UpstreamTlsProfile`]).  It is enforced in two places,
+//! because pingora builds the ClientHello and lets a caller choose only the
+//! key-establishment groups in it:
+//!
+//! - **Groups, in the offer.**  [`UpstreamTls::apply`] replaces the groups
+//!   pingora would offer with the profile's.  The upstream can only pick from
+//!   what it was offered, so under `cnsa2` no key is ever established without
+//!   ML-KEM-1024.
+//! - **Protocol version and cipher suite, after the handshake.**  pingora's
+//!   ClientHello still lists TLS 1.0 to 1.3 and its own cipher suites,
+//!   whatever the profile.  [`UpstreamTls::check`] therefore compares what was
+//!   negotiated with the profile once the connection is up, and `main` calls it
+//!   from `connected_to_upstream`, which runs before any part of the request
+//!   is written, for a pooled connection as for a new one.  A connection that
+//!   falls short is dropped and the request answered 502.
+//!
+//! One parameter is out of reach: the **signature algorithm of the
+//! handshake**.  pingora offers a fixed list that puts the SHA-256 algorithms
+//! first, includes none for ML-DSA, and cannot be changed per peer; it is not
+//! reported after the handshake either.  So an upstream with an RSA key
+//! usually signs its handshake as `rsa_pss_rsae_sha256`, under every profile,
+//! unless the upstream itself is configured to prefer or require SHA-384
+//! (under TLS 1.3 an ECDSA P-384 key always signs over SHA-384).  Key
+//! establishment and record protection are what the profiles guarantee.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use openssl::stack::Stack;
 use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::verify::X509VerifyFlags;
 use openssl::x509::{X509PurposeId, X509StoreContext};
-use pingora_core::protocols::tls::CaType;
+use pingora_core::protocols::tls::{CaType, SslDigest};
 use pingora_core::tls::pkey::{PKey, Private};
 use pingora_core::tls::x509::X509;
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::utils::tls::CertKey;
 use tracing::warn;
 
-use crate::config::ProxyConfig;
+use crate::config::{ProxyConfig, UpstreamTlsProfile};
+use crate::listener_tls;
+
+/// What the `cnsa1` profile offers: the `cnsa2` groups first, then ECDH on
+/// P-384 for an upstream without ML-KEM.  P-384 is the only classical group in
+/// the offer, so it is also the only curve a TLS 1.2 handshake can use.
+const CNSA1_GROUPS: &str = "SecP384r1MLKEM1024:MLKEM1024:secp384r1";
+
+/// The TLS 1.2 cipher suites of CNSA 1.0 (RFC 9151), by OpenSSL's names.
+const CNSA1_TLS12_SUITES: [&str; 2] = [
+    "ECDHE-ECDSA-AES256-GCM-SHA384",
+    "ECDHE-RSA-AES256-GCM-SHA384",
+];
+
+/// Protocol versions as OpenSSL, and so pingora's digest, names them.
+const TLS13: &str = "TLSv1.3";
+const TLS12: &str = "TLSv1.2";
+
+/// The groups offered to the upstream under `profile`; `None` leaves the
+/// offer to OpenSSL's default list.
+fn groups(profile: UpstreamTlsProfile) -> Option<&'static str> {
+    match profile {
+        UpstreamTlsProfile::Cnsa2 => Some(listener_tls::GROUPS),
+        UpstreamTlsProfile::Cnsa1 => Some(CNSA1_GROUPS),
+        UpstreamTlsProfile::Legacy => None,
+    }
+}
+
+/// Whether `profile` lets a request travel over a connection that negotiated
+/// `version` and `cipher`.  The group needs no check: see the module docs.
+fn permits(profile: UpstreamTlsProfile, version: &str, cipher: &str) -> bool {
+    let tls13 = version == TLS13 && cipher == listener_tls::CIPHERSUITE;
+    match profile {
+        UpstreamTlsProfile::Cnsa2 => tls13,
+        UpstreamTlsProfile::Cnsa1 => {
+            tls13 || (version == TLS12 && CNSA1_TLS12_SUITES.contains(&cipher))
+        }
+        UpstreamTlsProfile::Legacy => true,
+    }
+}
 
 /// OpenSSL's `X509_V_ERR_INVALID_PURPOSE`, which the `openssl` crate does not
 /// name: the certificate's own extensions rule out the requested use.
@@ -44,6 +113,7 @@ pub struct UpstreamTls {
     client_cert: Option<Arc<CertKey>>,
     verify_hostname: bool,
     insecure: bool,
+    profile: UpstreamTlsProfile,
 }
 
 impl UpstreamTls {
@@ -106,7 +176,13 @@ impl UpstreamTls {
             client_cert,
             verify_hostname: !cfg.upstream_skip_hostname_verification,
             insecure,
+            profile: cfg.upstream_tls_profile,
         })
+    }
+
+    /// The configured `[proxy].upstream_tls_profile`.
+    pub fn profile(&self) -> UpstreamTlsProfile {
+        self.profile
     }
 
     /// Pingora installs `ca` as the connection's certificate verification store;
@@ -116,11 +192,38 @@ impl UpstreamTls {
     /// the chain and only leaves the name unchecked.  Pingora keys connection
     /// reuse on the client certificate, so a pooled connection is never shared
     /// between peers that present different ones.
+    ///
+    /// The profile's groups replace the ones pingora would offer.
+    /// `--insecure-upstream` does not touch the profile: it stops verifying
+    /// who the upstream is, not how the connection is protected.
     pub fn apply(&self, peer: &mut HttpPeer) {
         peer.options.ca = self.ca_certs.clone();
         peer.options.verify_cert = !self.insecure;
         peer.options.verify_hostname = !self.insecure && self.verify_hostname;
         peer.client_cert_key = self.client_cert.clone();
+        peer.options.curves = groups(self.profile).map(Cow::Borrowed);
+    }
+
+    /// Whether the upstream connection described by `tls` may carry a request
+    /// under the configured profile; `Err` says what it negotiated instead.
+    ///
+    /// `tls` is the connection's TLS digest as pingora hands it to
+    /// `connected_to_upstream`.  A connection without one is not TLS at all,
+    /// which only the `legacy` profile lets through; `main` never asks pingora
+    /// for such a connection.
+    pub fn check(&self, tls: Option<&SslDigest>) -> Result<(), String> {
+        let profile = self.profile;
+        let negotiated = match tls {
+            Some(tls) if permits(profile, &tls.version, &tls.cipher) => return Ok(()),
+            Some(tls) => format!("{} with {}", tls.version, tls.cipher),
+            None if profile == UpstreamTlsProfile::Legacy => return Ok(()),
+            None => "no TLS".to_owned(),
+        };
+        Err(format!(
+            "the upstream negotiated {negotiated}, which [proxy].upstream_tls_profile = \"{}\" \
+             does not allow",
+            profile.name()
+        ))
     }
 }
 
@@ -162,20 +265,24 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use std::net::SocketAddr;
+
     use openssl::asn1::Asn1Time;
     use openssl::bn::BigNum;
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::hash::MessageDigest;
     use openssl::nid::Nid;
     use openssl::pkey::{PKey, Private};
-    use openssl::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
+    use openssl::ssl::{SslAcceptor, SslAcceptorBuilder, SslMethod, SslVerifyMode, SslVersion};
     use openssl::x509::extension::{
         BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
     };
     use openssl::x509::{X509Builder, X509NameBuilder};
     use pingora_core::connectors::{ConnectorOptions, TransportConnector};
+    use pingora_core::protocols::Stream;
     use tokio::io::AsyncReadExt;
+    use tokio::task::JoinHandle;
     use tokio::time::timeout;
+
+    use crate::test_support;
 
     const HOSTNAME: &str = "upstream.test";
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -211,8 +318,7 @@ mod tests {
 
     /// `Role::Ca` with an issuer is an intermediate CA.
     fn build(cn: &str, issuer: Option<&Certificate>, role: Role) -> Certificate {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let key = test_support::rsa_key();
         let mut name = X509NameBuilder::new().unwrap();
         name.append_entry_by_nid(Nid::COMMONNAME, cn).unwrap();
         let name = name.build();
@@ -261,7 +367,7 @@ mod tests {
                 b.append_extension(san).unwrap();
             }
         }
-        b.sign(issuer.map_or(&key, |ca| &ca.1), MessageDigest::sha256())
+        b.sign(issuer.map_or(&key, |ca| &ca.1), test_support::digest())
             .unwrap();
         (b.build(), key)
     }
@@ -269,8 +375,7 @@ mod tests {
     /// The `tls_key` argument for a config that presents no client certificate,
     /// where it goes unused.
     fn unused_key() -> PKey<Private> {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+        test_support::any_key()
     }
 
     fn config(path: String) -> ProxyConfig {
@@ -367,23 +472,29 @@ mod tests {
         assert!(!a.options.verify_hostname);
     }
 
-    /// Exercise the real Pingora connection path against a local TLS server
-    /// presenting `server_cert`.  With `client_ca`, that server requires a
-    /// client certificate chaining to it, as Apache's `SSLVerifyClient require`
-    /// does.  Both the async connection and the blocking OpenSSL server
-    /// handshake have timeouts, and every server accepts one connection on an
-    /// ephemeral port.
+    /// How a test upstream is set up beyond its certificate.
+    type Shape = fn(&mut SslAcceptorBuilder);
+
+    /// An upstream that meets the `cnsa2` profile: the parameters this proxy's
+    /// own listener insists on.
+    fn cnsa2_upstream(acceptor: &mut SslAcceptorBuilder) {
+        listener_tls::apply(acceptor, "").unwrap();
+    }
+
+    /// Start a local TLS server presenting `server_cert`, set up by `shape`.
+    /// With `client_ca`, it requires a client certificate chaining to it, as
+    /// Apache's `SSLVerifyClient require` does.  It accepts one connection on
+    /// an ephemeral port, with timeouts on the blocking OpenSSL handshake.
     ///
-    /// Returns each end's view: whether the proxy got a connection the server
-    /// kept, and the client certificate the server verified — or why it refused
-    /// the handshake.
-    async fn connect(
-        tls: &UpstreamTls,
+    /// Returns its address and its view of that connection: the client
+    /// certificate it verified, or why it refused the handshake.
+    async fn serve(
         server_cert: &Certificate,
-        connector_ca: Option<String>,
         client_ca: Option<&X509>,
-    ) -> (pingora_core::Result<()>, Result<Option<X509>, String>) {
+        shape: Shape,
+    ) -> (SocketAddr, JoinHandle<Result<Option<X509>, String>>) {
         let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        shape(&mut acceptor);
         acceptor.set_certificate(&server_cert.0).unwrap();
         acceptor.set_private_key(&server_cert.1).unwrap();
         acceptor.check_private_key().unwrap();
@@ -412,17 +523,40 @@ mod tests {
             .await
             .unwrap()
         });
+        (address, server)
+    }
 
+    /// The proxy's side of a connection to `address`, over the real Pingora
+    /// connection path, with a timeout.
+    async fn open(
+        tls: &UpstreamTls,
+        address: SocketAddr,
+        connector_ca: Option<String>,
+    ) -> pingora_core::Result<Stream> {
         let mut options = ConnectorOptions::new(1);
         options.ca_file = connector_ca;
         let connector = TransportConnector::new(Some(options));
         let mut peer = HttpPeer::new(address, true, HOSTNAME.into());
         peer.options.connection_timeout = Some(TIMEOUT);
         tls.apply(&mut peer);
-        let connected = timeout(TIMEOUT, connector.new_stream(&peer))
+        timeout(TIMEOUT, connector.new_stream(&peer))
             .await
-            .expect("upstream handshake timed out");
-        let client = match connected {
+            .expect("upstream handshake timed out")
+    }
+
+    /// Connect to a `cnsa2` upstream presenting `server_cert` (see [`serve`]).
+    ///
+    /// Returns each end's view: whether the proxy got a connection the server
+    /// kept, and the client certificate the server verified — or why it refused
+    /// the handshake.
+    async fn connect(
+        tls: &UpstreamTls,
+        server_cert: &Certificate,
+        connector_ca: Option<String>,
+        client_ca: Option<&X509>,
+    ) -> (pingora_core::Result<()>, Result<Option<X509>, String>) {
+        let (address, server) = serve(server_cert, client_ca, cnsa2_upstream).await;
+        let client = match open(tls, address, connector_ca).await {
             // A TLS 1.3 client completes its handshake before the server has
             // judged the client certificate, so a refusal only arrives with
             // the first read.  That is also where it reaches the proxy in
@@ -745,5 +879,228 @@ mod tests {
         assert!(connected.is_err());
         let refusal = seen.unwrap_err();
         assert!(refusal.contains("certificate purpose"), "{refusal}");
+    }
+    // ── The TLS profile ─────────────────────────────────────────────────────
+
+    use UpstreamTlsProfile::{Cnsa1, Cnsa2, Legacy};
+
+    /// An `UpstreamTls` that trusts `ca` under `profile`.
+    fn with_profile(ca: &X509, profile: UpstreamTlsProfile) -> UpstreamTls {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ProxyConfig {
+            upstream_ca: write_bundle(&dir, "upstream-ca.pem", &[ca]),
+            upstream_tls_profile: profile,
+            ..ProxyConfig::default()
+        };
+        UpstreamTls::from_config(&cfg, &unused_key(), false).unwrap()
+    }
+
+    /// What became of a request for an upstream.
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        /// It would be sent, over this protocol version and cipher suite.
+        Sent(String, String),
+        /// The two ends had no parameters in common.
+        NoHandshake,
+        /// The handshake succeeded and [`UpstreamTls::check`] refused its result.
+        Refused,
+    }
+
+    fn sent(version: &str, cipher: &str) -> Outcome {
+        Outcome::Sent(version.to_owned(), cipher.to_owned())
+    }
+
+    /// Connect to an upstream set up by `shape` and apply the profile check,
+    /// as `connected_to_upstream` does before a request is written.
+    async fn request(tls: &UpstreamTls, server_cert: &Certificate, shape: Shape) -> Outcome {
+        let (address, server) = serve(server_cert, None, shape).await;
+        let outcome = match open(tls, address, None).await {
+            Ok(stream) => {
+                let digest = stream.get_ssl_digest();
+                match tls.check(digest.as_deref()) {
+                    Ok(()) => {
+                        let digest = digest.expect("a TLS connection has a digest");
+                        sent(&digest.version, &digest.cipher)
+                    }
+                    Err(why) => {
+                        assert!(why.contains("[proxy].upstream_tls_profile"), "{why}");
+                        assert!(why.contains(tls.profile().name()), "{why}");
+                        Outcome::Refused
+                    }
+                }
+            }
+            Err(_) => Outcome::NoHandshake,
+        };
+        let _ = timeout(TIMEOUT + TIMEOUT, server).await;
+        outcome
+    }
+
+    const AES256: &str = "TLS_AES_256_GCM_SHA384";
+
+    #[test]
+    fn each_profile_offers_its_own_groups() {
+        let ca = certificate("Private CA", None);
+        for (profile, offered) in [
+            (Cnsa2, Some("SecP384r1MLKEM1024:MLKEM1024")),
+            (Cnsa1, Some("SecP384r1MLKEM1024:MLKEM1024:secp384r1")),
+            (Legacy, None),
+        ] {
+            let mut peer = HttpPeer::new("127.0.0.1:443", true, HOSTNAME.into());
+            // Whatever the peer held before is replaced, not kept.
+            peer.options.curves = Some(Cow::Borrowed("X25519"));
+            with_profile(&ca.0, profile).apply(&mut peer);
+            assert_eq!(peer.options.curves.as_deref(), offered, "{profile:?}");
+        }
+        // The default, and unaffected by --insecure-upstream.
+        let cfg = ProxyConfig::default();
+        for insecure in [false, true] {
+            let tls = UpstreamTls::from_config(&cfg, &unused_key(), insecure).unwrap();
+            assert_eq!(tls.profile(), Cnsa2);
+            let mut peer = HttpPeer::new("127.0.0.1:443", true, HOSTNAME.into());
+            tls.apply(&mut peer);
+            assert_eq!(peer.options.curves.as_deref(), Some(listener_tls::GROUPS));
+        }
+    }
+
+    #[test]
+    fn the_check_names_what_was_negotiated_and_the_profile() {
+        let ca = certificate("Private CA", None);
+        let digest = |version: &'static str, cipher: &'static str| {
+            SslDigest::new(version, cipher, None, None, Vec::new())
+        };
+        // `SslDigest::new` takes the cipher first.
+        let tls12 = digest("ECDHE-RSA-AES256-GCM-SHA384", "TLSv1.2");
+        let tls13 = digest(AES256, "TLSv1.3");
+        let aes128 = digest("TLS_AES_128_GCM_SHA256", "TLSv1.3");
+
+        let strict = with_profile(&ca.0, Cnsa2);
+        strict.check(Some(&tls13)).unwrap();
+        assert_eq!(
+            strict.check(Some(&tls12)).unwrap_err(),
+            "the upstream negotiated TLSv1.2 with ECDHE-RSA-AES256-GCM-SHA384, which \
+             [proxy].upstream_tls_profile = \"cnsa2\" does not allow"
+        );
+        assert!(strict.check(Some(&aes128)).is_err());
+        assert!(strict.check(None).unwrap_err().contains("negotiated no TLS"));
+
+        let transitional = with_profile(&ca.0, Cnsa1);
+        transitional.check(Some(&tls13)).unwrap();
+        transitional.check(Some(&tls12)).unwrap();
+        assert!(transitional.check(Some(&aes128)).is_err());
+        assert!(transitional.check(None).is_err());
+        // TLS 1.2 without forward secrecy, with AES-128, or in CBC mode.
+        for cipher in [
+            "AES256-GCM-SHA384",
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            "ECDHE-RSA-AES256-SHA384",
+        ] {
+            let other = SslDigest::new(cipher, "TLSv1.2", None, None, Vec::new());
+            assert!(transitional.check(Some(&other)).is_err(), "{cipher}");
+        }
+        // A TLS 1.3 suite name under an older version is not a TLS 1.3 session.
+        let odd = SslDigest::new(AES256, "TLSv1.2", None, None, Vec::new());
+        assert!(transitional.check(Some(&odd)).is_err());
+
+        let legacy = with_profile(&ca.0, Legacy);
+        for digest in [&tls12, &tls13, &aes128, &odd] {
+            legacy.check(Some(digest)).unwrap();
+        }
+        legacy.check(None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_profile_decides_which_upstreams_are_sent_a_request() {
+        let ca = certificate("Private CA", None);
+        let leaf = certificate(HOSTNAME, Some(&ca));
+        let cnsa2 = with_profile(&ca.0, Cnsa2);
+        let cnsa1 = with_profile(&ca.0, Cnsa1);
+        let legacy = with_profile(&ca.0, Legacy);
+
+        use Outcome::{NoHandshake, Refused};
+        let tls13 = || sent("TLSv1.3", AES256);
+        // Each upstream, and what [cnsa2, cnsa1, legacy] make of it.
+        let cases: [(&str, Shape, [Outcome; 3]); 9] = [
+            (
+                // pingora's default offer, which `legacy` leaves alone, has no
+                // ML-KEM-1024 group, so it cannot reach a cnsa2-only upstream.
+                "this proxy's own listener parameters",
+                cnsa2_upstream,
+                [tls13(), tls13(), NoHandshake],
+            ),
+            (
+                "ML-KEM-1024 without the P-384 hybrid",
+                |a| a.set_groups_list("MLKEM1024").unwrap(),
+                [tls13(), tls13(), NoHandshake],
+            ),
+            (
+                "ML-KEM-1024 among other groups",
+                |a| a.set_groups_list("X25519:SecP384r1MLKEM1024:secp256r1").unwrap(),
+                [tls13(), tls13(), sent("TLSv1.3", AES256)],
+            ),
+            (
+                "TLS 1.3 with P-384 and no ML-KEM",
+                |a| a.set_groups_list("secp384r1").unwrap(),
+                [NoHandshake, tls13(), tls13()],
+            ),
+            (
+                "TLS 1.3 with X25519 and P-256 only",
+                |a| a.set_groups_list("X25519MLKEM768:X25519:secp256r1").unwrap(),
+                [NoHandshake, NoHandshake, tls13()],
+            ),
+            (
+                "ML-KEM-1024 with AES-128 only",
+                |a| {
+                    a.set_groups_list("SecP384r1MLKEM1024:X25519").unwrap();
+                    a.set_ciphersuites("TLS_AES_128_GCM_SHA256").unwrap();
+                },
+                [Refused, Refused, sent("TLSv1.3", "TLS_AES_128_GCM_SHA256")],
+            ),
+            (
+                "TLS 1.2 with ECDHE on P-384 and AES-256-GCM",
+                |a| {
+                    a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+                    a.set_groups_list("secp384r1").unwrap();
+                    a.set_cipher_list("ECDHE-RSA-AES256-GCM-SHA384").unwrap();
+                },
+                [
+                    NoHandshake,
+                    sent("TLSv1.2", "ECDHE-RSA-AES256-GCM-SHA384"),
+                    sent("TLSv1.2", "ECDHE-RSA-AES256-GCM-SHA384"),
+                ],
+            ),
+            (
+                "TLS 1.2 with ECDHE on P-384 and AES-128-GCM",
+                |a| {
+                    a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+                    a.set_groups_list("secp384r1").unwrap();
+                    a.set_cipher_list("ECDHE-RSA-AES128-GCM-SHA256").unwrap();
+                },
+                [
+                    NoHandshake,
+                    Refused,
+                    sent("TLSv1.2", "ECDHE-RSA-AES128-GCM-SHA256"),
+                ],
+            ),
+            (
+                // No group is involved, so the offer cannot rule this one out:
+                // only the check after the handshake does.
+                "TLS 1.2 with RSA key transport",
+                |a| {
+                    a.set_max_proto_version(Some(SslVersion::TLS1_2)).unwrap();
+                    a.set_cipher_list("AES256-GCM-SHA384").unwrap();
+                },
+                [Refused, Refused, sent("TLSv1.2", "AES256-GCM-SHA384")],
+            ),
+        ];
+        for (upstream, shape, expected) in cases {
+            for (tls, expected) in [&cnsa2, &cnsa1, &legacy].into_iter().zip(expected) {
+                assert_eq!(
+                    request(tls, &leaf, shape).await,
+                    expected,
+                    "{upstream}, under {}",
+                    tls.profile().name()
+                );
+            }
+        }
     }
 }

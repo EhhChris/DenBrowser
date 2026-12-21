@@ -835,10 +835,6 @@ mod tests {
     use base64::Engine as _;
     use openssl::asn1::Asn1Time;
     use openssl::bn::BigNum;
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::hash::MessageDigest;
-    use openssl::nid::Nid;
-    use openssl::pkey::PKey;
     use openssl::x509::{X509Builder, X509NameBuilder};
     use serde_json::Value;
 
@@ -1206,8 +1202,7 @@ mod tests {
 
     /// A self-signed certificate with the given subject, as base64 DER.
     fn cert_b64(subject: &[(&str, &str)]) -> String {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let key = crate::test_support::any_key();
         let mut name = X509NameBuilder::new().unwrap();
         for (field, value) in subject {
             name.append_entry_by_text(field, value).unwrap();
@@ -1224,7 +1219,7 @@ mod tests {
             .unwrap();
         b.set_not_after(&Asn1Time::days_from_now(1).unwrap())
             .unwrap();
-        b.sign(&key, MessageDigest::sha256()).unwrap();
+        b.sign(&key, crate::test_support::digest()).unwrap();
         base64::engine::general_purpose::STANDARD.encode(b.build().to_der().unwrap())
     }
 

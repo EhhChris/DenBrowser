@@ -81,6 +81,12 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub upstream_present_tls_cert: bool,
 
+    /// What the TLS connection to the upstream must negotiate before a request
+    /// is sent over it: `"cnsa2"` (the default), `"cnsa1"` or `"legacy"`.  See
+    /// [`UpstreamTlsProfile`].
+    #[serde(default)]
+    pub upstream_tls_profile: UpstreamTlsProfile,
+
     /// Path to the TLS server certificate chain in PEM format.
     #[serde(default)]
     pub tls_cert: String,
@@ -103,6 +109,50 @@ pub struct ProxyConfig {
     /// against the proxy's working directory, as `tls_key` does.
     #[serde(default)]
     pub tls_key_passphrase_file: String,
+
+    /// The signature algorithms the listener signs its handshake with and
+    /// accepts from client certificates, as an OpenSSL list of TLS names
+    /// separated by colons.  Empty (the default) is the CNSA set, which every
+    /// RSA key and an ECDSA P-384 key can satisfy; see `listener_tls`.  Which
+    /// algorithm applies follows from the key in a certificate, so this is the
+    /// one listener TLS parameter that depends on what the CA issues: name the
+    /// algorithms here only when the certificates in use need one outside the
+    /// set, such as `ecdsa_secp256r1_sha256` for a P-256 key.
+    #[serde(default)]
+    pub tls_signature_algorithms: String,
+}
+
+/// `[proxy].upstream_tls_profile` — the least the TLS connection to the
+/// upstream may negotiate.
+///
+/// The browser's connection to this proxy always meets the first profile; this
+/// setting exists because the upstream is someone else's server.  A connection
+/// that falls short is closed before the request is sent (see `upstream_tls`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamTlsProfile {
+    /// CNSA 2.0: TLS 1.3 with `TLS_AES_256_GCM_SHA384`, and key establishment
+    /// by ML-KEM-1024, alone or combined with ECDH on P-384.
+    #[default]
+    Cnsa2,
+    /// As `cnsa2`, and also CNSA 1.0 for an upstream without ML-KEM: ECDH on
+    /// P-384 alone, under TLS 1.3 or under TLS 1.2 with an
+    /// `ECDHE-…-AES256-GCM-SHA384` suite.
+    Cnsa1,
+    /// Whatever pingora negotiates by default, unchecked: TLS 1.0 and later
+    /// with any of its cipher suites and OpenSSL's default groups.
+    Legacy,
+}
+
+impl UpstreamTlsProfile {
+    /// The name the config file uses for this profile.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cnsa2 => "cnsa2",
+            Self::Cnsa1 => "cnsa1",
+            Self::Legacy => "legacy",
+        }
+    }
 }
 
 impl ProxyConfig {
@@ -218,22 +268,22 @@ impl std::fmt::Debug for Secret {
 
 /// `[attestation]` — the proxy's own attestation key material.
 ///
-/// The private key is what decrypts per-request ECIES tokens,
+/// The private key is what decrypts per-request attestation tokens,
 /// so a proxy without it cannot verify anything.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationConfig {
-    /// Path to the EC P-256 attestation private key, SEC1 PEM — the private
-    /// half of the public key baked into the browser build for this proxy
-    /// (`scripts/gen-attest-key.sh --name <proxy>` writes both).  Relative
-    /// paths resolve against the proxy's working directory, as `client_ca`
-    /// does.  Required; startup aborts when it is unset, unreadable, or not a
-    /// parseable EC key.
+    /// Path to the ML-KEM-1024 attestation private key, unencrypted PKCS#8
+    /// PEM — the private half of the public key baked into the browser build
+    /// for this proxy (`scripts/gen-attest-key.sh --name <proxy>` writes
+    /// both).  Relative paths resolve against the proxy's working directory,
+    /// as `client_ca` does.  Required; startup aborts when it is unset,
+    /// unreadable, or not an ML-KEM-1024 key.
     #[serde(default)]
     pub private_key: String,
 
-    /// Path to the previous browser build's attestation private key, SEC1 PEM,
-    /// accepted alongside `private_key`.  Blank for none.
+    /// Path to the previous browser build's attestation private key, in the
+    /// same form, accepted alongside `private_key`.  Blank for none.
     #[serde(default)]
     pub previous_private_key: String,
 }
@@ -610,6 +660,10 @@ mod tests {
         // client certificate is offered unless the operator says otherwise.
         assert!(!c.proxy.upstream_skip_hostname_verification);
         assert!(!c.proxy.upstream_present_tls_cert);
+        // The strict profile unless the operator names another, and the
+        // listener's built-in signature algorithms.
+        assert_eq!(c.proxy.upstream_tls_profile, UpstreamTlsProfile::Cnsa2);
+        assert!(c.proxy.tls_signature_algorithms.is_empty());
         assert!(c.proxy.tls_cert.is_empty());
         assert!(c.proxy.tls_key.is_empty());
         // Optional: a plaintext key needs no passphrase.
@@ -675,6 +729,49 @@ mod tests {
         // Booleans, not paths: a string is a type error rather than "truthy".
         assert!(
             toml::from_str::<Config>("[proxy]\nupstream_present_tls_cert = \"yes\"\n").is_err()
+        );
+    }
+
+    #[test]
+    fn parses_the_upstream_tls_profile() {
+        for (written, profile) in [
+            ("cnsa2", UpstreamTlsProfile::Cnsa2),
+            ("cnsa1", UpstreamTlsProfile::Cnsa1),
+            ("legacy", UpstreamTlsProfile::Legacy),
+        ] {
+            let c: Config =
+                toml::from_str(&format!("[proxy]\nupstream_tls_profile = \"{written}\"\n")).unwrap();
+            assert_eq!(c.proxy.upstream_tls_profile, profile);
+            assert_eq!(profile.name(), written);
+        }
+        // Omitted, like every other [proxy] setting, it takes its default.
+        let c: Config = toml::from_str("[proxy]\n").unwrap();
+        assert_eq!(c.proxy.upstream_tls_profile, UpstreamTlsProfile::Cnsa2);
+
+        // A name that is not a profile stops startup and lists the ones that
+        // are; so does an empty one, which must not read as a quiet default.
+        for written in ["CNSA2", "cnsa", "tls1.2", "none", ""] {
+            let error = toml::from_str::<Config>(&format!(
+                "[proxy]\nupstream_tls_profile = \"{written}\"\n"
+            ))
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("upstream_tls_profile"), "{written}: {error}");
+            for name in ["cnsa2", "cnsa1", "legacy"] {
+                assert!(error.contains(name), "{written}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn parses_the_listener_signature_algorithms() {
+        let c: Config = toml::from_str(
+            "[proxy]\ntls_signature_algorithms = \"rsa_pss_rsae_sha384:ecdsa_secp256r1_sha256\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.proxy.tls_signature_algorithms,
+            "rsa_pss_rsae_sha384:ecdsa_secp256r1_sha256"
         );
     }
 

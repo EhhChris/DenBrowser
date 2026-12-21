@@ -504,8 +504,6 @@ mod tests {
     use base64::Engine as _;
     use openssl::asn1::Asn1Time;
     use openssl::bn::BigNum;
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::hash::MessageDigest;
     use openssl::nid::Nid;
     use openssl::pkey::{PKey, Private};
     use openssl::x509::extension::BasicConstraints;
@@ -519,10 +517,7 @@ mod tests {
         }
     }
 
-    fn p256_key() -> PKey<Private> {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
-    }
+    use crate::test_support;
 
     fn name(cn: &str) -> openssl::x509::X509Name {
         let mut b = X509NameBuilder::new().unwrap();
@@ -532,7 +527,7 @@ mod tests {
 
     /// A self-signed CA: returns the certificate and its key.
     fn make_ca(cn: &str) -> (X509, PKey<Private>) {
-        let key = p256_key();
+        let key = test_support::rsa_key();
         let mut b = X509Builder::new().unwrap();
         b.set_version(2).unwrap();
         b.set_serial_number(&BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap())
@@ -544,7 +539,7 @@ mod tests {
         b.set_not_after(&Asn1Time::days_from_now(3650).unwrap()).unwrap();
         b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
             .unwrap();
-        b.sign(&key, MessageDigest::sha256()).unwrap();
+        b.sign(&key, test_support::digest()).unwrap();
         (b.build(), key)
     }
 
@@ -555,7 +550,7 @@ mod tests {
         not_before: i64,
         not_after: i64,
     ) -> X509 {
-        let key = p256_key();
+        let key = test_support::any_key();
         let mut b = X509Builder::new().unwrap();
         b.set_version(2).unwrap();
         b.set_serial_number(&BigNum::from_u32(42).unwrap().to_asn1_integer().unwrap())
@@ -565,7 +560,7 @@ mod tests {
         b.set_pubkey(&key).unwrap();
         b.set_not_before(&Asn1Time::from_unix(not_before).unwrap()).unwrap();
         b.set_not_after(&Asn1Time::from_unix(not_after).unwrap()).unwrap();
-        b.sign(&ca.1, MessageDigest::sha256()).unwrap();
+        b.sign(&ca.1, test_support::digest()).unwrap();
         b.build()
     }
 
@@ -678,7 +673,7 @@ mod tests {
     fn rejects_a_cert_with_no_common_name() {
         let ca = make_ca("Test Machine CA");
         let v = verifier(&ca, &[]);
-        let key = p256_key();
+        let key = test_support::any_key();
         let mut b = X509Builder::new().unwrap();
         b.set_version(2).unwrap();
         b.set_serial_number(&BigNum::from_u32(7).unwrap().to_asn1_integer().unwrap())
@@ -688,7 +683,7 @@ mod tests {
         b.set_pubkey(&key).unwrap();
         b.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
         b.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
-        b.sign(&ca.1, MessageDigest::sha256()).unwrap();
+        b.sign(&ca.1, test_support::digest()).unwrap();
         assert!(matches!(
             v.verify_cert(&b64(&b.build())),
             Err(MachineError::NoCommonName)

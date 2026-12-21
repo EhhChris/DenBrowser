@@ -3,15 +3,15 @@ use std::net::IpAddr;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::STANDARD, Engine};
-use p256::ecdh::diffie_hellman;
-use p256::{PublicKey, SecretKey};
-use sha2::{Digest, Sha256};
+use openssl::md::Md;
+use openssl::pkey::Id;
+use openssl::pkey_ctx::PkeyCtx;
+use openssl::symm::{decrypt_aead, Cipher};
 
 use crate::audit::Reason;
 use crate::config::AttestationConfig;
+use crate::kem::{self, DecapsulationKey, SharedSecret};
 
 const MAX_TS_DRIFT_SECS: i64 = 30;
 
@@ -34,7 +34,10 @@ const _: () = assert!(
 );
 
 const NONCE_LEN: usize = 16;
-const HEX_HASH_LEN: usize = 64;
+
+/// Bytes in the SHA-384 digest that binds a request body to its token.
+pub const BODY_HASH_LEN: usize = 48;
+const HEX_HASH_LEN: usize = 2 * BODY_HASH_LEN;
 
 /// Upper bound on expired nonces one commit removes, so a commit after a long
 /// idle gap never turns into a full drain.  Total eviction work is bounded by
@@ -52,14 +55,27 @@ const MAX_PREVIOUS_KEY_CLIENTS: usize = 65_536;
 /// Upper bound on stale or expired entries one insertion removes.
 const MAX_EVICTIONS_PER_INSERT: usize = 256;
 
-// ephem_pub(65) + IV(12) + plaintext(≥1) + GCM-tag(16)
-const TOKEN_MIN_LEN: usize = 94;
+// Token layout: an ML-KEM-1024 ciphertext, the AES-GCM IV, then the encrypted
+// plaintext with its GCM tag appended.
+const IV_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+const IV_OFFSET: usize = kem::CIPHERTEXT_LEN;
+const CT_OFFSET: usize = IV_OFFSET + IV_LEN;
+// kem_ct(1568) + IV(12) + plaintext(≥1) + GCM-tag(16)
+const TOKEN_MIN_LEN: usize = CT_OFFSET + 1 + TAG_LEN;
 
-const PLAINTEXT_PREFIX: &[u8] = b"denbrowser-attest:v2";
+const AES_KEY_LEN: usize = 32;
+
+/// HKDF `info` for the token's AES-256-GCM key.  It names the protocol version
+/// and the key's one use, so the same shared secret could never yield a key
+/// for anything else.  The browser (patch 006) uses the same bytes.
+const KDF_INFO: &[u8] = b"denbrowser-attest:v3 aes-256-gcm key";
+
+const PLAINTEXT_PREFIX: &[u8] = b"denbrowser-attest:v3";
 
 /// Sentinel that replaces the body-hash field when the DenBrowser client
 /// declines to bind the body (large uploads).  It can never collide with a
-/// real hash: a hex SHA-256 is always 64 chars, and this is not.
+/// real hash: a hex SHA-384 is always 96 chars, and this is not.
 const UNBOUND_SENTINEL: &[u8] = b"unbound";
 
 /// Header values + URL fields the verifier compares against the decrypted
@@ -76,14 +92,14 @@ pub struct AttestInputs<'a> {
 
 /// How the request body is (or isn't) cryptographically bound to the token.
 ///
-/// `Hash` is the normal case: the token commits to `sha256(body)` and the proxy
+/// `Hash` is the normal case: the token commits to `sha384(body)` and the proxy
 /// buffers + verifies the body before forwarding.  `Unbound` is the large-upload
 /// escape hatch: the DenBrowser client omits the body hash for uploads too large
 /// to hash up front, so the proxy streams the body straight through without
 /// buffering.  Origin attestation, nonce replay, timestamp, and method/host/path
 /// binding still apply — only per-body integrity is dropped for these requests.
 pub enum BodyBinding {
-    Hash([u8; 32]),
+    Hash([u8; BODY_HASH_LEN]),
     Unbound,
 }
 
@@ -145,21 +161,35 @@ fn check_commit_window(ts: i64, now: i64) -> Result<(), AttestError> {
     Ok(())
 }
 
-/// Derive the AES key for `key` and `ephem_pub` and decrypt `ct_tag`; `None`
-/// when the GCM tag does not authenticate.
-fn decrypt(key: &SecretKey, ephem_pub: &PublicKey, iv: &[u8], ct_tag: &[u8]) -> Option<Vec<u8>> {
-    let shared = diffie_hellman(key.to_nonzero_scalar(), ephem_pub.as_affine());
+/// The token's AES-256-GCM key: HKDF-SHA-384 (RFC 5869) over the ML-KEM shared
+/// secret, with no salt and [`KDF_INFO`] as the info.
+fn derive_aes_key(shared: &SharedSecret) -> Result<[u8; AES_KEY_LEN], openssl::error::ErrorStack> {
+    let mut ctx = PkeyCtx::new_id(Id::HKDF)?;
+    ctx.derive_init()?;
+    ctx.set_hkdf_md(Md::sha384())?;
+    ctx.set_hkdf_key(shared)?;
+    ctx.add_hkdf_info(KDF_INFO)?;
+    let mut key = [0u8; AES_KEY_LEN];
+    ctx.derive(Some(&mut key))?;
+    Ok(key)
+}
 
-    let mut h = Sha256::new();
-    h.update(shared.raw_secret_bytes());
-    h.update([0x00, 0x00, 0x00, 0x01]);
-    let digest = h.finalize();
-    let aes_key = &digest[..16];
+/// Recover the token's AES key with `key` and decrypt `ct_tag`; `None` when
+/// the GCM tag does not authenticate.
+///
+/// A token made for another key ends here too.  ML-KEM does not report a
+/// foreign ciphertext: decapsulation hands back a secret the sender never had
+/// (see [`DecapsulationKey::decapsulate`]), so the tag cannot match.
+fn decrypt(key: &DecapsulationKey, kem_ct: &[u8], iv: &[u8], ct_tag: &[u8]) -> Option<Vec<u8>> {
+    // 5. ML-KEM-1024 decapsulation, then HKDF-SHA-384 → AES-256 key.  Neither
+    //    fails on anything a client controls: the ciphertext is always the
+    //    right length here.
+    let shared = key.decapsulate(kem_ct).ok()?;
+    let aes_key = derive_aes_key(&shared).ok()?;
 
-    // 6. AES-128-GCM decrypt
-    let cipher = Aes128Gcm::new_from_slice(aes_key).expect("slice is 16 bytes");
-    let nonce_arr: [u8; 12] = iv.try_into().expect("IV is 12 bytes");
-    cipher.decrypt(&Nonce::from(nonce_arr), ct_tag).ok()
+    // 6. AES-256-GCM decrypt
+    let (ct, tag) = ct_tag.split_at(ct_tag.len().checked_sub(TAG_LEN)?);
+    decrypt_aead(Cipher::aes_256_gcm(), &aes_key, Some(iv), &[], ct, tag).ok()
 }
 
 /// Steps 7 and 8 of phase 1: compare `plaintext` with the request and return
@@ -180,7 +210,7 @@ fn check_plaintext(plaintext: &[u8], i: &AttestInputs<'_>) -> Result<BodyBinding
     }
 
     // 8. Body binding.  Either the `unbound` sentinel (large upload, streamed
-    //    through without a body check) or a hex SHA-256 that phase 2 compares
+    //    through without a body check) or a hex SHA-384 that phase 2 compares
     //    against the actual body.
     let body_binding = if parts[6] == UNBOUND_SENTINEL {
         BodyBinding::Unbound
@@ -188,7 +218,7 @@ fn check_plaintext(plaintext: &[u8], i: &AttestInputs<'_>) -> Result<BodyBinding
         if parts[6].len() != HEX_HASH_LEN {
             return Err(AttestError::PlaintextMismatch);
         }
-        let mut expected_body_hash = [0u8; 32];
+        let mut expected_body_hash = [0u8; BODY_HASH_LEN];
         for (idx, pair) in parts[6].chunks(2).enumerate() {
             let s = std::str::from_utf8(pair).map_err(|_| AttestError::PlaintextMismatch)?;
             expected_body_hash[idx] =
@@ -373,7 +403,7 @@ fn expired(inserted: Instant, now: Instant) -> bool {
 
 /// `[attestation] previous_private_key` and the clients seen using it.
 struct PreviousKey {
-    key: SecretKey,
+    key: DecapsulationKey,
     clients: Mutex<PreviousKeyClients>,
 }
 
@@ -382,7 +412,7 @@ const CURRENT_FIRST: &[DecryptionKey] = &[DecryptionKey::Current, DecryptionKey:
 const PREVIOUS_FIRST: &[DecryptionKey] = &[DecryptionKey::Previous, DecryptionKey::Current];
 
 pub struct Verifier {
-    private_key: SecretKey,
+    private_key: DecapsulationKey,
     previous: Option<PreviousKey>,
     nonce_cache: Mutex<NonceCache>,
 }
@@ -420,7 +450,7 @@ impl std::fmt::Display for AttestError {
             Self::InvalidNonce(r) => write!(f, "invalid X-DenBrowser-Nonce: {r}"),
             Self::NonceReplay => write!(f, "nonce already seen — replay rejected"),
             Self::InvalidToken(r) => write!(f, "invalid token: {r}"),
-            Self::DecryptFailed => write!(f, "AES-128-GCM authentication failed"),
+            Self::DecryptFailed => write!(f, "AES-256-GCM authentication failed"),
             Self::PlaintextMismatch => write!(f, "plaintext mismatch"),
             Self::BodyHashMismatch => write!(f, "body hash mismatch"),
         }
@@ -454,7 +484,7 @@ impl Verifier {
         if cfg.private_key.is_empty() {
             anyhow::bail!(
                 "attestation.private_key is not set — point it at this proxy's \
-                 EC P-256 private key (scripts/gen-attest-key.sh --name <proxy>)"
+                 ML-KEM-1024 private key (scripts/gen-attest-key.sh --name <proxy>)"
             );
         }
         let pem = std::fs::read_to_string(&cfg.private_key).map_err(|e| {
@@ -476,7 +506,7 @@ impl Verifier {
         let pem = std::fs::read_to_string(path).map_err(|e| {
             anyhow::anyhow!("cannot read attestation previous_private_key {path}: {e}")
         })?;
-        let key = SecretKey::from_sec1_pem(&pem).map_err(|e| {
+        let key = DecapsulationKey::from_pem(pem.as_bytes()).map_err(|e| {
             anyhow::anyhow!("cannot parse attestation previous_private_key {path}: {e}")
         })?;
         verifier.with_previous(key).map_err(|e| {
@@ -494,21 +524,22 @@ impl Verifier {
     /// A verifier for the current key in `pem` and, optionally, the previous
     /// key in `previous_pem`.
     pub fn from_pems(pem: &str, previous_pem: Option<&str>) -> anyhow::Result<Self> {
-        let key = SecretKey::from_sec1_pem(pem)?;
         let verifier = Self {
-            private_key: key,
+            private_key: DecapsulationKey::from_pem(pem.as_bytes())?,
             previous: None,
             nonce_cache: Mutex::new(NonceCache::default()),
         };
         match previous_pem {
-            Some(previous_pem) => verifier.with_previous(SecretKey::from_sec1_pem(previous_pem)?),
+            Some(previous_pem) => {
+                verifier.with_previous(DecapsulationKey::from_pem(previous_pem.as_bytes())?)
+            }
             None => Ok(verifier),
         }
     }
 
     /// Add `key` as the previous key; refused if it is the current key.
-    fn with_previous(mut self, key: SecretKey) -> anyhow::Result<Self> {
-        if key == self.private_key {
+    fn with_previous(mut self, key: DecapsulationKey) -> anyhow::Result<Self> {
+        if key.same_key(&self.private_key) {
             anyhow::bail!("both settings name the same key");
         }
         self.previous = Some(PreviousKey {
@@ -529,7 +560,7 @@ impl Verifier {
         }
     }
 
-    fn secret_key(&self, key: DecryptionKey) -> Option<&SecretKey> {
+    fn secret_key(&self, key: DecryptionKey) -> Option<&DecapsulationKey> {
         match key {
             DecryptionKey::Current => Some(&self.private_key),
             DecryptionKey::Previous => self.previous.as_ref().map(|p| &p.key),
@@ -605,27 +636,23 @@ impl Verifier {
             }
         }
 
-        // 4. Token decode + split: ephem_pub(65) || IV(12) || ct+tag
+        // 4. Token decode + split: kem_ct(1568) || IV(12) || ct+tag
         let raw = STANDARD
             .decode(i.token_b64)
             .map_err(|_| AttestError::InvalidToken("invalid base64"))?;
         if raw.len() < TOKEN_MIN_LEN {
             return Err(AttestError::InvalidToken("token too short"));
         }
-        let ephem_bytes = &raw[..65];
-        let iv = &raw[65..77];
-        let ct_tag = &raw[77..];
+        let kem_ct = &raw[..IV_OFFSET];
+        let iv = &raw[IV_OFFSET..CT_OFFSET];
+        let ct_tag = &raw[CT_OFFSET..];
 
-        // 5. ECDH + ANSI X9.63 KDF (SHA-256, counter 0x00000001) → AES-128 key
-        let ephem_pub = PublicKey::from_sec1_bytes(ephem_bytes)
-            .map_err(|_| AttestError::InvalidToken("EC point not on curve"))?;
-
-        // Each configured key in turn; the first whose plaintext matches the
-        // request is the result.
+        // Steps 5 and 6 with each configured key in turn; the first whose
+        // plaintext matches the request is the result.
         let order = self.attempt_order(client_ip, now);
         let attempts = order.iter().filter_map(|&k| {
             let secret = self.secret_key(k)?;
-            Some((k, decrypt(secret, &ephem_pub, iv, ct_tag)))
+            Some((k, decrypt(secret, kem_ct, iv, ct_tag)))
         });
         let (key, body_binding) = select_key(attempts, |plaintext| check_plaintext(plaintext, i))?;
 
@@ -678,7 +705,7 @@ impl Verifier {
     pub fn verify_body_and_commit(
         &self,
         p1: &PhaseOne,
-        actual_body_hash: &[u8; 32],
+        actual_body_hash: &[u8; BODY_HASH_LEN],
     ) -> Result<(), AttestError> {
         if let BodyBinding::Hash(expected) = &p1.body_binding
             && expected != actual_body_hash
@@ -692,8 +719,11 @@ impl Verifier {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use p256::elliptic_curve::sec1::ToEncodedPoint;
-    use rand_core::{OsRng, RngCore};
+    use crate::kem::EncapsulationKey;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::sign::Signer;
+    use openssl::symm::encrypt_aead;
 
     #[test]
     fn from_config_requires_private_key() {
@@ -718,7 +748,7 @@ pub(crate) mod tests {
     #[test]
     fn from_config_rejects_unparseable_key_file() {
         let path = std::env::temp_dir().join("denbrowser-not-a-key.pem");
-        std::fs::write(&path, b"-----BEGIN EC PRIVATE KEY-----\nnope\n").unwrap();
+        std::fs::write(&path, b"-----BEGIN PRIVATE KEY-----\nnope\n").unwrap();
         let cfg = AttestationConfig {
             private_key: path.to_string_lossy().into_owned(),
             ..Default::default()
@@ -730,26 +760,46 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("cannot parse attestation private_key"));
     }
 
-    fn sha256_hex(data: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(data);
-        let digest = h.finalize();
-        let mut s = String::with_capacity(64);
-        for b in digest {
+    fn sha384_hex(data: &[u8]) -> String {
+        let mut s = String::with_capacity(HEX_HASH_LEN);
+        for b in body_hash(data) {
             s.push_str(&format!("{b:02x}"));
         }
         s
     }
 
-    fn body_hash(body: &[u8]) -> [u8; 32] {
-        let mut h = Sha256::new();
-        h.update(body);
-        h.finalize().into()
+    fn body_hash(body: &[u8]) -> [u8; BODY_HASH_LEN] {
+        openssl::sha::sha384(body)
     }
 
-    /// Mirrors DenBrowserAttest.cpp::AddAttestHeaders — produces a v2 token.
+    fn random_bytes<const N: usize>() -> [u8; N] {
+        let mut buf = [0u8; N];
+        openssl::rand::rand_bytes(&mut buf).unwrap();
+        buf
+    }
+
+    /// HKDF-SHA-384 written out from RFC 5869 over plain HMAC, with the info
+    /// string spelled again, so the tokens these tests mint do not depend on
+    /// [`derive_aes_key`] agreeing with itself.
+    fn kdf(shared: &SharedSecret) -> [u8; AES_KEY_LEN] {
+        let hmac = |key: &[u8], parts: &[&[u8]]| -> Vec<u8> {
+            let key = PKey::hmac(key).unwrap();
+            let mut signer = Signer::new(MessageDigest::sha384(), &key).unwrap();
+            for part in parts {
+                signer.update(part).unwrap();
+            }
+            signer.sign_to_vec().unwrap()
+        };
+        // Extract with the default salt, a hash length of zeros; then the
+        // first (and only) block of Expand.
+        let prk = hmac(&[0u8; 48], &[shared]);
+        let okm = hmac(&prk, &[b"denbrowser-attest:v3 aes-256-gcm key", &[1]]);
+        okm[..AES_KEY_LEN].try_into().unwrap()
+    }
+
+    /// Mirrors DenBrowserAttest.cpp::AddAttestHeaders — produces a v3 token.
     pub(crate) fn make_token(
-        proxy_pub: &PublicKey,
+        proxy_pub: &EncapsulationKey,
         nonce_b64: &str,
         ts: &str,
         host: &str,
@@ -764,14 +814,14 @@ pub(crate) mod tests {
             host,
             method,
             path,
-            &sha256_hex(body),
+            &sha384_hex(body),
         )
     }
 
     /// Like `make_token` but takes the raw body-binding field so tests can
     /// build the `unbound` sentinel (or malformed values) directly.
     fn make_token_with_body_field(
-        proxy_pub: &PublicKey,
+        proxy_pub: &EncapsulationKey,
         nonce_b64: &str,
         ts: &str,
         host: &str,
@@ -779,35 +829,37 @@ pub(crate) mod tests {
         path: &str,
         body_field: &str,
     ) -> String {
-        let ephem_priv = SecretKey::random(&mut OsRng);
-        let ephem_pub = ephem_priv.public_key();
-        let shared = diffie_hellman(ephem_priv.to_nonzero_scalar(), proxy_pub.as_affine());
-
-        let mut h = Sha256::new();
-        h.update(shared.raw_secret_bytes());
-        h.update([0x00, 0x00, 0x00, 0x01]);
-        let digest = h.finalize();
-        let aes_key = &digest[..16];
-
-        let iv = [0u8; 12]; // fixed IV is fine for unit tests
         let plaintext = format!(
-            "denbrowser-attest:v2\n{nonce_b64}\n{ts}\n{host}\n{method}\n{path}\n{body_field}"
+            "denbrowser-attest:v3\n{nonce_b64}\n{ts}\n{host}\n{method}\n{path}\n{body_field}"
         );
-        let cipher = Aes128Gcm::new_from_slice(aes_key).unwrap();
-        let ct_tag = cipher
-            .encrypt(&Nonce::from(iv), plaintext.as_bytes())
-            .unwrap();
+        seal(proxy_pub, plaintext.as_bytes())
+    }
 
-        let ep_bytes = ephem_pub.to_encoded_point(false).as_bytes().to_vec();
-        let mut token = ep_bytes;
+    /// A token carrying `plaintext`, whatever it is, for `proxy_pub`.
+    fn seal(proxy_pub: &EncapsulationKey, plaintext: &[u8]) -> String {
+        let (kem_ct, shared) = proxy_pub.encapsulate().unwrap();
+        let iv = [0u8; IV_LEN]; // fixed IV is fine for unit tests
+        let mut tag = [0u8; TAG_LEN];
+        let ct = encrypt_aead(
+            Cipher::aes_256_gcm(),
+            &kdf(&shared),
+            Some(&iv),
+            &[],
+            plaintext,
+            &mut tag,
+        )
+        .unwrap();
+
+        let mut token = kem_ct;
         token.extend_from_slice(&iv);
-        token.extend_from_slice(&ct_tag);
+        token.extend_from_slice(&ct);
+        token.extend_from_slice(&tag);
         STANDARD.encode(token)
     }
 
-    fn fresh_verifier() -> (Verifier, PublicKey) {
-        let priv_key = SecretKey::random(&mut OsRng);
-        let pub_key = priv_key.public_key();
+    fn fresh_verifier() -> (Verifier, EncapsulationKey) {
+        let priv_key = DecapsulationKey::generate();
+        let pub_key = priv_key.encapsulation_key().unwrap();
         (
             Verifier {
                 private_key: priv_key,
@@ -821,9 +873,7 @@ pub(crate) mod tests {
     fn fresh_nonce_b64() -> String {
         // Random per call so tests don't collide on retries; the verifier under
         // test has a per-test cache so distinctness within a test is enough.
-        let mut buf = [0u8; NONCE_LEN];
-        OsRng.fill_bytes(&mut buf);
-        STANDARD.encode(buf)
+        STANDARD.encode(random_bytes::<NONCE_LEN>())
     }
 
     fn now_ts() -> String {
@@ -1015,6 +1065,184 @@ pub(crate) mod tests {
         };
         // Either GCM auth or plaintext-prefix mismatch — both are rejections.
         assert!(v.verify_headers(&inputs, None).is_err());
+    }
+
+    // ── Token format ────────────────────────────────────────────────────────
+
+    /// Inputs for a `GET example.com/x` carrying `token`.
+    fn inputs_for<'a>(ts: &'a str, nonce: &'a str, token: &'a str) -> AttestInputs<'a> {
+        AttestInputs {
+            ts,
+            nonce_b64: nonce,
+            token_b64: token,
+            host: "example.com",
+            method: "GET",
+            path: "/x",
+        }
+    }
+
+    #[test]
+    fn a_token_shorter_than_the_format_allows_is_malformed() {
+        // Including the length of a token in the earlier P-256 format, which
+        // is what a browser built before this format sends.
+        let (v, _) = fresh_verifier();
+        let ts = now_ts();
+        let nonce = fresh_nonce_b64();
+        for len in [0, 1, 94, 300, TOKEN_MIN_LEN - 1] {
+            let token = STANDARD.encode(vec![0u8; len]);
+            let err = v
+                .verify_headers(&inputs_for(&ts, &nonce, &token), None)
+                .err()
+                .expect("a short token must be refused");
+            assert!(matches!(err, AttestError::InvalidToken("token too short")), "{len}: {err}");
+            assert_eq!(err.reason(), Reason::TokenMalformed);
+        }
+        let err = v
+            .verify_headers(&inputs_for(&ts, &nonce, "not base64!"), None)
+            .err()
+            .unwrap();
+        assert!(matches!(err, AttestError::InvalidToken("invalid base64")), "{err}");
+    }
+
+    #[test]
+    fn a_token_of_the_minimum_length_is_decrypted() {
+        // One byte of plaintext: long enough to be a token, so it reaches the
+        // decryption, and then says nothing the request could match.
+        let (v, pk) = fresh_verifier();
+        let ts = now_ts();
+        let nonce = fresh_nonce_b64();
+        let token = seal(&pk, b"x");
+        assert_eq!(STANDARD.decode(&token).unwrap().len(), TOKEN_MIN_LEN);
+        assert!(matches!(
+            v.verify_headers(&inputs_for(&ts, &nonce, &token), None),
+            Err(AttestError::PlaintextMismatch)
+        ));
+    }
+
+    #[test]
+    fn any_altered_byte_of_a_token_fails_authentication() {
+        let (v, pk) = fresh_verifier();
+        let ts = now_ts();
+        let nonce = fresh_nonce_b64();
+        let token = make_token(&pk, &nonce, &ts, "example.com", "GET", "/x", b"");
+        let raw = STANDARD.decode(&token).unwrap();
+        // The KEM ciphertext, the IV, the encrypted request and the tag.
+        for at in [0, IV_OFFSET - 1, IV_OFFSET, CT_OFFSET, raw.len() - TAG_LEN, raw.len() - 1] {
+            let mut altered = raw.clone();
+            altered[at] ^= 0x01;
+            let altered = STANDARD.encode(altered);
+            let err = v
+                .verify_headers(&inputs_for(&ts, &nonce, &altered), None)
+                .err()
+                .expect("an altered token must be refused");
+            assert!(matches!(err, AttestError::DecryptFailed), "byte {at}: {err}");
+            assert_eq!(err.to_string(), "AES-256-GCM authentication failed");
+        }
+        // The token itself was sound.
+        v.verify_headers(&inputs_for(&ts, &nonce, &token), None).unwrap();
+    }
+
+    #[test]
+    fn a_plaintext_of_another_version_or_hash_length_is_a_mismatch() {
+        let (v, pk) = fresh_verifier();
+        let ts = now_ts();
+        let nonce = fresh_nonce_b64();
+        let sha256_of_nothing = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(sha256_of_nothing.len(), 64);
+        let good_hash = sha384_hex(b"");
+        let upper_hash = good_hash.to_uppercase();
+        for plaintext in [
+            // The right fields under the previous version's label.
+            format!("denbrowser-attest:v2\n{nonce}\n{ts}\nexample.com\nGET\n/x\n{good_hash}"),
+            // The right label over a SHA-256 body hash.
+            format!("denbrowser-attest:v3\n{nonce}\n{ts}\nexample.com\nGET\n/x\n{sha256_of_nothing}"),
+            // A body hash of the right length that is not hex.
+            format!("denbrowser-attest:v3\n{nonce}\n{ts}\nexample.com\nGET\n/x\n{}", "g".repeat(96)),
+            // A field too many, and one too few.
+            format!("denbrowser-attest:v3\n{nonce}\n{ts}\nexample.com\nGET\n/x\n{good_hash}\n"),
+            format!("denbrowser-attest:v3\n{nonce}\n{ts}\nexample.com\nGET\n/x"),
+        ] {
+            let token = seal(&pk, plaintext.as_bytes());
+            assert!(
+                matches!(
+                    v.verify_headers(&inputs_for(&ts, &nonce, &token), None),
+                    Err(AttestError::PlaintextMismatch)
+                ),
+                "{plaintext:?}"
+            );
+        }
+        // Hex digits are accepted in either case, as before.
+        let plaintext =
+            format!("denbrowser-attest:v3\n{nonce}\n{ts}\nexample.com\nGET\n/x\n{upper_hash}");
+        let token = seal(&pk, plaintext.as_bytes());
+        let p1 = v.verify_headers(&inputs_for(&ts, &nonce, &token), None).unwrap();
+        assert!(matches!(p1.body_binding, BodyBinding::Hash(h) if h == body_hash(b"")));
+    }
+
+    #[test]
+    fn the_key_derivation_is_hkdf_sha384_as_rfc_5869_defines_it() {
+        // `kdf` is the RFC's two steps over plain HMAC; `derive_aes_key` asks
+        // OpenSSL's HKDF for the same thing.
+        for shared in [[0u8; kem::SHARED_SECRET_LEN], [0xa5; kem::SHARED_SECRET_LEN], random_bytes()] {
+            assert_eq!(derive_aes_key(&shared).unwrap(), kdf(&shared));
+        }
+    }
+
+    // ── Interoperability with the browser's library ─────────────────────────
+
+    /// A token minted by NSS 3.125.1, the library in the Firefox ESR release
+    /// DenBrowser builds on, with the calls patch 006 makes: `PK11_Encapsulate`,
+    /// `PK11_Derive` under `CKM_HKDF_DERIVE`, and `PK11_Encrypt` under
+    /// `CKM_AES_GCM`.  Every other token in these tests is minted with OpenSSL,
+    /// the library that then verifies it, so this is the one that would notice
+    /// the two libraries reading the format differently.
+    const NSS_TOKEN: &str = include_str!("testdata/attest-v3-nss-token.b64");
+
+    /// The private key `NSS_TOKEN` was minted for.  A test vector: it protects
+    /// nothing and is used nowhere else.
+    const NSS_TOKEN_KEY: &str = "-----BEGIN PRIVATE KEY-----\n\
+        MFQCAQAwCwYJYIZIAWUDBAQDBEKAQM8QwAzRQshZVBz7E46+fJ85LJ/TEhIMFNZ2\n\
+        M4OjdHx7TFsGrqcRby+2K2u2s6SuHRxiR/vr+cGZUHtZyzs8iKo=\n\
+        -----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn a_token_minted_by_nss_decrypts_to_the_request_it_was_minted_for() {
+        let token = NSS_TOKEN.trim();
+        let raw = STANDARD.decode(token).unwrap();
+        let key = DecapsulationKey::from_pem(NSS_TOKEN_KEY.as_bytes()).unwrap();
+        let plaintext = decrypt(
+            &key,
+            &raw[..IV_OFFSET],
+            &raw[IV_OFFSET..CT_OFFSET],
+            &raw[CT_OFFSET..],
+        )
+        .expect("the NSS token must decrypt");
+        assert_eq!(
+            String::from_utf8(plaintext.clone()).unwrap(),
+            format!(
+                "denbrowser-attest:v3\nAAECAwQFBgcICQoLDA0ODw==\n1700000000\nproxy.example\n\
+                 POST\n/api/items?id=7\n{}",
+                sha384_hex(b"hello")
+            )
+        );
+
+        let inputs = AttestInputs {
+            ts: "1700000000",
+            nonce_b64: "AAECAwQFBgcICQoLDA0ODw==",
+            token_b64: token,
+            host: "proxy.example",
+            method: "POST",
+            path: "/api/items?id=7",
+        };
+        let binding = check_plaintext(&plaintext, &inputs).unwrap();
+        assert!(matches!(binding, BodyBinding::Hash(h) if h == body_hash(b"hello")));
+
+        // Through the front door only its age stands against it.
+        let v = Verifier::from_pem(NSS_TOKEN_KEY).unwrap();
+        assert!(matches!(
+            v.verify_headers(&inputs, None),
+            Err(AttestError::TimestampDrift(_))
+        ));
     }
 
     // ── Replay-cache expiry ──────────────────────────────────────────────────
@@ -1258,10 +1486,9 @@ pub(crate) mod tests {
     // The previous-key client cache is driven through `verify_headers_at` with
     // a supplied clock, as the replay cache is above.
 
-    fn key_pem(key: &SecretKey) -> String {
-        key.to_sec1_pem(p256::pkcs8::LineEnding::LF)
-            .unwrap()
-            .to_string()
+    /// The PEM of a fresh key nothing will encapsulate to.
+    fn fresh_pem() -> String {
+        DecapsulationKey::generate().to_pem()
     }
 
     fn write_pem(dir: &tempfile::TempDir, name: &str, pem: &str) -> String {
@@ -1271,11 +1498,15 @@ pub(crate) mod tests {
     }
 
     /// A verifier with a current and a previous key, and their public keys.
-    fn two_key_verifier() -> (Verifier, PublicKey, PublicKey) {
-        let current = SecretKey::random(&mut OsRng);
-        let previous = SecretKey::random(&mut OsRng);
-        let v = Verifier::from_pems(&key_pem(&current), Some(&key_pem(&previous))).unwrap();
-        (v, current.public_key(), previous.public_key())
+    fn two_key_verifier() -> (Verifier, EncapsulationKey, EncapsulationKey) {
+        let current = DecapsulationKey::generate();
+        let previous = DecapsulationKey::generate();
+        let v = Verifier::from_pems(&current.to_pem(), Some(&previous.to_pem())).unwrap();
+        (
+            v,
+            current.encapsulation_key().unwrap(),
+            previous.encapsulation_key().unwrap(),
+        )
     }
 
     /// The ts, nonce and token of a fresh `GET example.com/x` for `pk`.
@@ -1286,7 +1517,7 @@ pub(crate) mod tests {
     }
 
     impl Signed {
-        fn new(pk: &PublicKey) -> Self {
+        fn new(pk: &EncapsulationKey) -> Self {
             let ts = now_ts();
             let nonce = fresh_nonce_b64();
             let token = make_token(pk, &nonce, &ts, "example.com", "GET", "/x", b"");
@@ -1320,7 +1551,7 @@ pub(crate) mod tests {
     #[test]
     fn from_config_treats_a_blank_previous_key_as_none() {
         let dir = tempfile::tempdir().unwrap();
-        let current = write_pem(&dir, "current.pem", &key_pem(&SecretKey::random(&mut OsRng)));
+        let current = write_pem(&dir, "current.pem", &fresh_pem());
         for blank in ["", "   ", " \t\n"] {
             let cfg = AttestationConfig {
                 private_key: current.clone(),
@@ -1334,13 +1565,13 @@ pub(crate) mod tests {
     #[test]
     fn from_config_loads_the_previous_key() {
         let dir = tempfile::tempdir().unwrap();
-        let previous = SecretKey::random(&mut OsRng);
+        let previous = DecapsulationKey::generate();
         let cfg = AttestationConfig {
-            private_key: write_pem(&dir, "current.pem", &key_pem(&SecretKey::random(&mut OsRng))),
-            previous_private_key: write_pem(&dir, "previous.pem", &key_pem(&previous)),
+            private_key: write_pem(&dir, "current.pem", &fresh_pem()),
+            previous_private_key: write_pem(&dir, "previous.pem", &previous.to_pem()),
         };
         let v = Verifier::from_config(&cfg).unwrap();
-        let req = Signed::new(&previous.public_key());
+        let req = Signed::new(&previous.encapsulation_key().unwrap());
         let p1 = v.verify_headers(&req.inputs(), None).unwrap();
         assert_eq!(p1.key, DecryptionKey::Previous);
     }
@@ -1349,7 +1580,7 @@ pub(crate) mod tests {
     fn from_config_rejects_a_missing_previous_key_file() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = AttestationConfig {
-            private_key: write_pem(&dir, "current.pem", &key_pem(&SecretKey::random(&mut OsRng))),
+            private_key: write_pem(&dir, "current.pem", &fresh_pem()),
             previous_private_key: "/nonexistent/partner-a-previous.pem".into(),
         };
         let err = Verifier::from_config(&cfg)
@@ -1366,11 +1597,11 @@ pub(crate) mod tests {
     fn from_config_rejects_an_unparseable_previous_key_file() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = AttestationConfig {
-            private_key: write_pem(&dir, "current.pem", &key_pem(&SecretKey::random(&mut OsRng))),
+            private_key: write_pem(&dir, "current.pem", &fresh_pem()),
             previous_private_key: write_pem(
                 &dir,
                 "previous.pem",
-                "-----BEGIN EC PRIVATE KEY-----\nnope\n",
+                "-----BEGIN PRIVATE KEY-----\nnope\n",
             ),
         };
         let err = Verifier::from_config(&cfg)
@@ -1386,7 +1617,7 @@ pub(crate) mod tests {
     #[test]
     fn from_config_rejects_a_previous_key_equal_to_the_current_key() {
         let dir = tempfile::tempdir().unwrap();
-        let pem = key_pem(&SecretKey::random(&mut OsRng));
+        let pem = fresh_pem();
         let current = write_pem(&dir, "current.pem", &pem);
         // The same file, and a copy of it under another name.
         for previous in [current.clone(), write_pem(&dir, "copy.pem", &pem)] {
@@ -1405,7 +1636,7 @@ pub(crate) mod tests {
     #[test]
     fn from_config_rejects_the_current_key_in_a_differently_formatted_file() {
         let dir = tempfile::tempdir().unwrap();
-        let pem = key_pem(&SecretKey::random(&mut OsRng));
+        let pem = fresh_pem();
         let crlf = pem.replace('\n', "\r\n");
         assert_ne!(crlf, pem);
         let cfg = AttestationConfig {
@@ -1435,7 +1666,7 @@ pub(crate) mod tests {
     #[test]
     fn a_previous_key_token_fails_to_decrypt_without_a_previous_key() {
         let (v, current) = fresh_verifier();
-        let previous = SecretKey::random(&mut OsRng).public_key();
+        let previous = DecapsulationKey::generate().encapsulation_key().unwrap();
         let p1 = v
             .verify_headers(&Signed::new(&current).inputs(), ip(CLIENT_A))
             .unwrap();
@@ -1449,7 +1680,7 @@ pub(crate) mod tests {
     #[test]
     fn a_token_for_a_third_key_fails_to_decrypt() {
         let (v, _, _) = two_key_verifier();
-        let other = SecretKey::random(&mut OsRng).public_key();
+        let other = DecapsulationKey::generate().encapsulation_key().unwrap();
         let req = Signed::new(&other);
         assert!(matches!(
             v.verify_headers(&req.inputs(), ip(CLIENT_A)),
@@ -1707,56 +1938,50 @@ pub(crate) mod tests {
     // AES-GCM does not commit to its key, so one ciphertext and tag can
     // authenticate under two keys.  These build such a token: a well-formed
     // request under one key, garbage under the other.
-
-    fn kdf(ephem: &SecretKey, pk: &PublicKey) -> [u8; 16] {
-        let shared = diffie_hellman(ephem.to_nonzero_scalar(), pk.as_affine());
-        let mut h = Sha256::new();
-        h.update(shared.raw_secret_bytes());
-        h.update([0x00, 0x00, 0x00, 0x01]);
-        h.finalize()[..16].try_into().unwrap()
-    }
+    //
+    // Whoever builds one needs both AES keys.  The one under the key the token
+    // is addressed to comes with the encapsulation.  The other is what that
+    // key's holder derives from a ciphertext not made for it, which ML-KEM
+    // computes from a private value (see `DecapsulationKey::decapsulate`): so
+    // only someone holding that private key can build this token, as the test
+    // does.  The verdict must not depend on the order of the attempts even
+    // then, which is what a leaked previous key would put to the test.
 
     /// The GCM keystream for `k` under the all-zero IV.
-    fn keystream(k: &[u8; 16], len: usize) -> Vec<u8> {
-        use aes_gcm::aead::AeadInPlace;
-        let cipher = Aes128Gcm::new_from_slice(k).unwrap();
-        let mut ks = vec![0u8; len];
-        cipher
-            .encrypt_in_place_detached(&Nonce::from([0u8; 12]), b"", &mut ks)
-            .unwrap();
-        ks
+    fn keystream(k: &[u8; AES_KEY_LEN], len: usize) -> Vec<u8> {
+        let mut tag = [0u8; TAG_LEN];
+        let zeros = vec![0u8; len];
+        encrypt_aead(Cipher::aes_256_gcm(), k, Some(&[0u8; IV_LEN]), &[], &zeros, &mut tag).unwrap()
     }
 
     /// The GCM tag of ciphertext `c` under `k` and the all-zero IV.
-    fn tag(k: &[u8; 16], c: &[u8]) -> u128 {
-        use aes_gcm::aead::AeadInPlace;
-        let cipher = Aes128Gcm::new_from_slice(k).unwrap();
+    fn tag(k: &[u8; AES_KEY_LEN], c: &[u8]) -> u128 {
         let ks = keystream(k, c.len());
-        let mut p: Vec<u8> = c.iter().zip(&ks).map(|(a, b)| a ^ b).collect();
-        let tag = cipher
-            .encrypt_in_place_detached(&Nonce::from([0u8; 12]), b"", &mut p)
-            .unwrap();
-        assert_eq!(p, c);
-        u128::from_be_bytes(tag.into())
+        let p: Vec<u8> = c.iter().zip(&ks).map(|(a, b)| a ^ b).collect();
+        let mut tag = [0u8; TAG_LEN];
+        let again =
+            encrypt_aead(Cipher::aes_256_gcm(), k, Some(&[0u8; IV_LEN]), &[], &p, &mut tag).unwrap();
+        assert_eq!(again, c);
+        u128::from_be_bytes(tag)
     }
 
     /// (ts, nonce, token, path) for a `GET example.com/<path>` token valid
-    /// under `valid_pk` whose tag also authenticates under `other_pk`.
+    /// under `valid` whose tag also authenticates under `other`.
     fn dual_key_token(
-        valid_pk: &PublicKey,
-        other_pk: &PublicKey,
+        valid: &DecapsulationKey,
+        other: &DecapsulationKey,
     ) -> (String, String, String, String) {
         const FREE: usize = 40;
         loop {
-            let e = SecretKey::random(&mut OsRng);
-            let k1 = kdf(&e, valid_pk);
-            let k2 = kdf(&e, other_pk);
+            let (kem_ct, shared) = valid.encapsulation_key().unwrap().encapsulate().unwrap();
+            let k1 = kdf(&shared);
+            let k2 = kdf(&other.decapsulate(&kem_ct).unwrap());
             let ts = now_ts();
             let nonce = fresh_nonce_b64();
             let base_path = format!("/{}", "@".repeat(FREE));
             let pt = format!(
-                "denbrowser-attest:v2\n{nonce}\n{ts}\nexample.com\nGET\n{base_path}\n{}",
-                sha256_hex(b"")
+                "denbrowser-attest:v3\n{nonce}\n{ts}\nexample.com\nGET\n{base_path}\n{}",
+                sha384_hex(b"")
             );
             let start = pt.find(&base_path).unwrap() + 1;
             let ks1 = keystream(&k1, pt.len());
@@ -1826,8 +2051,8 @@ pub(crate) mod tests {
             assert_eq!(t, tag(&k2, &c), "the tag must authenticate under both keys");
             let p1: Vec<u8> = c.iter().zip(&ks1).map(|(a, b)| a ^ b).collect();
             let path = String::from_utf8(p1[start - 1..start + FREE].to_vec()).unwrap();
-            let mut token = e.public_key().to_encoded_point(false).as_bytes().to_vec();
-            token.extend_from_slice(&[0u8; 12]);
+            let mut token = kem_ct;
+            token.extend_from_slice(&[0u8; IV_LEN]);
             token.extend_from_slice(&c);
             token.extend_from_slice(&t.to_be_bytes());
             return (ts, nonce, STANDARD.encode(token), path);
@@ -1841,19 +2066,22 @@ pub(crate) mod tests {
     #[test]
     fn a_token_valid_under_both_keys_gets_the_same_verdict_in_any_order() {
         use DecryptionKey::{Current, Previous};
-        let (v, current, previous) = two_key_verifier();
+        let current = DecapsulationKey::generate();
+        let previous = DecapsulationKey::generate();
+        let v = Verifier::from_pems(&current.to_pem(), Some(&previous.to_pem())).unwrap();
         let t0 = Instant::now();
         // A is cached as a previous-key client, B is not.
-        v.verify_headers_at(&Signed::new(&previous).inputs(), ip(CLIENT_A), t0)
+        let previous_pk = previous.encapsulation_key().unwrap();
+        v.verify_headers_at(&Signed::new(&previous_pk).inputs(), ip(CLIENT_A), t0)
             .unwrap();
         assert_eq!(v.attempt_order(ip(CLIENT_A), t0), PREVIOUS_FIRST);
         assert_eq!(v.attempt_order(ip(CLIENT_B), t0), CURRENT_FIRST);
 
-        for (valid, valid_pk, other_pk) in [
+        for (valid, valid_key, other_key) in [
             (Previous, &previous, &current),
             (Current, &current, &previous),
         ] {
-            let (ts, nonce, token, path) = dual_key_token(valid_pk, other_pk);
+            let (ts, nonce, token, path) = dual_key_token(valid_key, other_key);
             let inputs = AttestInputs {
                 ts: &ts,
                 nonce_b64: &nonce,

@@ -5,24 +5,29 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use clap::Parser;
 use pingora_core::listeners::tls::TlsSettings;
+use pingora_core::protocols::Digest;
 use pingora_core::server::Server;
 use pingora_core::tls::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::Result;
 use pingora_http::RequestHeader;
+use openssl::sha::Sha384;
 use pingora_proxy::{http_proxy_service, ProxyHttp, Session};
-use sha2::{Digest, Sha256};
 use tracing::{error, info, warn};
 
 mod attest;
 mod audit;
 mod config;
 mod health;
+mod kem;
+mod listener_tls;
 mod logging;
 mod machine;
 mod mtls;
 mod passthrough;
 mod ratelimit;
+#[cfg(test)]
+mod test_support;
 mod tls_key;
 mod upstream_tls;
 use attest::{AttestInputs, BodyBinding, Verifier};
@@ -64,8 +69,14 @@ const NONCE_HEADER: &str = "x-denbrowser-nonce";
 const TOKEN_HEADER: &str = "x-denbrowser-token";
 const ATTESTATION_HEADERS: [&str; 3] = [TS_HEADER, NONCE_HEADER, TOKEN_HEADER];
 
+/// The error a request ends with when the upstream's TLS falls short of
+/// `[proxy].upstream_tls_profile`.  Its name is what the audit record shows:
+/// `upstream error: UpstreamTlsProfile`.
+const UPSTREAM_TLS_PROFILE_ERROR: pingora_core::ErrorType =
+    pingora_core::ErrorType::Custom("UpstreamTlsProfile");
+
 #[derive(Parser, Debug)]
-#[command(about = "DenBrowser attestation proxy — verifies ECIES tokens, strips headers, forwards")]
+#[command(about = "DenBrowser attestation proxy — verifies attestation tokens, strips headers, forwards")]
 struct Args {
     /// DEV ONLY: skip TLS certificate and hostname verification of the
     /// upstream, allowing self-signed local upstreams.  Never enable in
@@ -137,8 +148,9 @@ impl ProxyHttp for DenBrowserProxy {
     /// The single upstream, over TLS with HTTP/2 preferred.
     ///
     /// Beyond the protocol preference and what `UpstreamTls::apply` installs
-    /// (the upstream trust settings and, when configured, this proxy's client
-    /// certificate), `PeerOptions` are left at pingora's defaults.  Two of those
+    /// (the upstream trust settings, the key-establishment groups of the TLS
+    /// profile and, when configured, this proxy's client certificate),
+    /// `PeerOptions` are left at pingora's defaults.  Two of those
     /// defaults changed in pingora 0.9.0 and were accepted deliberately:
     ///
     /// * `http_upstream_request_policy` strips hop-by-hop headers (`Connection`,
@@ -386,7 +398,7 @@ impl ProxyHttp for DenBrowserProxy {
         // the downstream stream, and pingora replays the retry buffer to the
         // upstream once we return `Ok(false)`.
         session.enable_retry_buffering();
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha384::new();
         let mut total = 0usize;
         loop {
             match session.read_request_body().await {
@@ -418,7 +430,7 @@ impl ProxyHttp for DenBrowserProxy {
             }
         }
 
-        let actual: [u8; 32] = hasher.finalize().into();
+        let actual = hasher.finish();
         if let Err(e) = self.verifier.verify_body_and_commit(&p1, &actual) {
             ctx.reject(e.reason(), e.to_string());
             let _ = session.respond_error(403).await;
@@ -429,6 +441,33 @@ impl ProxyHttp for DenBrowserProxy {
         // to the upstream on its own.
         ctx.forward();
         Ok(false)
+    }
+
+    /// Hold the upstream connection to `[proxy].upstream_tls_profile`.
+    ///
+    /// pingora calls this once the connection is up, new or taken from the
+    /// pool, and before it writes any part of the request; an error here
+    /// drops the connection and answers the client 502.  The profile's groups
+    /// were already the only ones offered (`UpstreamTls::apply`), so what is
+    /// left to check is the protocol version and cipher suite the upstream
+    /// chose from pingora's fixed offer — see `upstream_tls`.
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        _reused: bool,
+        _peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        digest: Option<&Digest>,
+        _ctx: &mut Self::CTX,
+    ) -> Result<()> {
+        let tls = digest.and_then(|d| d.ssl_digest.as_deref());
+        self.upstream_tls.check(tls).map_err(|why| {
+            // Logged here because the audit record carries only the error
+            // type, and the operator needs to know what the upstream offered.
+            warn!("{why} — the request was not sent");
+            pingora_core::Error::explain(UPSTREAM_TLS_PROFILE_ERROR, why).into_up()
+        })
     }
 
     /// Strip attestation headers from the request forwarded upstream.
@@ -605,6 +644,22 @@ fn main() {
             config.proxy.tls_cert
         );
     }
+    // Said at every start when it is not the default, like the two warnings
+    // below: each step down gives up part of what protects the upstream leg.
+    match upstream_tls.profile() {
+        config::UpstreamTlsProfile::Cnsa2 => {
+            info!("upstream TLS profile cnsa2 — TLS 1.3, AES-256-GCM, ML-KEM-1024")
+        }
+        config::UpstreamTlsProfile::Cnsa1 => warn!(
+            "upstream TLS profile cnsa1 ([proxy].upstream_tls_profile) — an upstream without \
+             ML-KEM-1024 is accepted with ECDH on P-384, which a quantum computer could break"
+        ),
+        config::UpstreamTlsProfile::Legacy => warn!(
+            "upstream TLS profile legacy ([proxy].upstream_tls_profile) — the upstream connection \
+             is held to no CNSA requirement: any protocol version, cipher suite and group \
+             pingora offers is accepted"
+        ),
+    }
     // Said at every start, like --insecure-upstream below: the upstream is no
     // longer told apart from another holder of a certificate from the same CA.
     // Under --insecure-upstream that warning already covers this one.
@@ -748,7 +803,9 @@ fn main() {
     // loader has no way to be given a passphrase.
     // Both arms start from the Mozilla-intermediate acceptor that
     // `TlsSettings::intermediate` builds, without its path-based key loading;
-    // mTLS adds the callback that records the verified client identity.
+    // mTLS adds the callback that records the verified client identity.  The
+    // preset's protocol versions, cipher suites and groups do not survive:
+    // `listener_tls::apply` below replaces them with the CNSA 2.0 set.
     let mut tls = match &mtls {
         Some(m) => TlsSettings::with_callbacks(m.tls_callbacks())
             .unwrap_or_else(|e| fatal(format!("TLS callback setup failed: {e}"))),
@@ -793,24 +850,32 @@ fn main() {
         }
         tls.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
     }
+    // The CNSA 2.0 parameters: TLS 1.3, AES-256-GCM, ML-KEM-1024, SHA-384
+    // handshake signatures, and no session tickets.  Last among the calls that
+    // touch them, so nothing above or in pingora's preset is left in force.
+    listener_tls::apply(&mut tls, &config.proxy.tls_signature_algorithms)
+        .unwrap_or_else(|e| fatal(e));
+    listener_tls::check_key(&listener_key, &config.proxy.tls_signature_algorithms)
+        .unwrap_or_else(|e| fatal(e));
     // TLS session resumption.  OpenSSL resumes a session on a context that
     // verifies client certificates only if the application has set a
     // session-ID context: the tag stored in every session that stops a session
     // established under one verification policy from being resumed under
     // another.  Without it, every resumption attempt by a client that cached a
-    // session (Firefox does, for TLS 1.3 tickets and TLS 1.2 session IDs)
-    // fails the handshake with "session id context uninitialized" and costs a
-    // second, full handshake plus an error line here.  Set unconditionally so
-    // the behaviour does not depend on whether mTLS is on.
+    // session (Firefox does) fails the handshake with "session id context
+    // uninitialized" and costs a second, full handshake plus an error line
+    // here.  Set unconditionally so the behaviour does not depend on whether
+    // mTLS is on.
     //
     // What resumption means for mTLS: a resumed handshake does not re-verify
     // the client certificate.  `mtls::Recorder` still runs and records the
     // identity from the certificate stored in the session, which was verified
-    // at the full handshake.  Sessions and tickets live for OpenSSL's default
-    // 7200 s, there is no 0-RTT early data, and a restart clears every session
-    // and the ticket key.  The proxy performs no revocation checking, so
-    // nothing checked at a full handshake goes unchecked on a resumed one,
-    // except expiry inside that window.
+    // at the full handshake.  Sessions are kept in this process's memory (see
+    // `listener_tls` for why there are no tickets) for OpenSSL's default
+    // 7200 s, at most OpenSSL's default of 20 000 of them; there is no 0-RTT
+    // early data, and a restart clears every session.  The proxy performs no
+    // revocation checking, so nothing checked at a full handshake goes
+    // unchecked on a resumed one, except expiry inside that window.
     tls.set_session_id_context(b"denbrowser-proxy")
         .unwrap_or_else(|e| fatal(format!("TLS session-ID context setup failed: {e}")));
     tls.enable_h2();
@@ -972,23 +1037,14 @@ mod tests {
     /// Default upstream TLS: system CA store, verification on, no client
     /// certificate — so the key it is handed goes unused.
     fn default_upstream_tls() -> UpstreamTls {
-        let group =
-            openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1).unwrap();
-        let key = openssl::pkey::PKey::from_ec_key(openssl::ec::EcKey::generate(&group).unwrap())
-            .unwrap();
+        let key = test_support::any_key();
         UpstreamTls::from_config(&config::ProxyConfig::default(), &key, false).unwrap()
     }
 
     /// A proxy with attestation only: no rate limit, bypass or machine layer.
     /// The key is a throwaway — none of these tests presents a token.
     fn test_proxy() -> DenBrowserProxy {
-        let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1)
-            .unwrap();
-        let pem = openssl::ec::EcKey::generate(&group)
-            .unwrap()
-            .private_key_to_pem()
-            .unwrap();
-        let verifier = Verifier::from_pem(std::str::from_utf8(&pem).unwrap()).unwrap();
+        let verifier = Verifier::from_pem(&attest_key().0).unwrap();
         let upstream_tls = default_upstream_tls();
         DenBrowserProxy::new(verifier, "upstream.internal:443", upstream_tls, None, None, None)
             .unwrap()
@@ -1087,22 +1143,15 @@ mod tests {
         assert_eq!(upstream.headers.get("x-keep").unwrap(), "k");
     }
 
-    /// A fresh EC P-256 private key as SEC1 PEM, and its public key.
-    fn attest_key() -> (String, p256::PublicKey) {
-        let group = openssl::ec::EcGroup::from_curve_name(openssl::nid::Nid::X9_62_PRIME256V1)
-            .unwrap();
-        let pem = openssl::ec::EcKey::generate(&group)
-            .unwrap()
-            .private_key_to_pem()
-            .unwrap();
-        let pem = String::from_utf8(pem).unwrap();
-        let public = p256::SecretKey::from_sec1_pem(&pem).unwrap().public_key();
-        (pem, public)
+    /// A fresh ML-KEM-1024 private key as PKCS#8 PEM, and its public key.
+    fn attest_key() -> (String, kem::EncapsulationKey) {
+        let key = kem::DecapsulationKey::generate();
+        (key.to_pem(), key.encapsulation_key().unwrap())
     }
 
     /// A proxy with a current and a previous attestation key, and their
     /// public keys.
-    fn two_key_proxy() -> (DenBrowserProxy, p256::PublicKey, p256::PublicKey) {
+    fn two_key_proxy() -> (DenBrowserProxy, kem::EncapsulationKey, kem::EncapsulationKey) {
         let (current_pem, current) = attest_key();
         let (previous_pem, previous) = attest_key();
         let verifier = Verifier::from_pems(&current_pem, Some(&previous_pem)).unwrap();
@@ -1118,7 +1167,7 @@ mod tests {
     /// the request itself, and the audit record.
     async fn attested_get(
         proxy: &DenBrowserProxy,
-        public: &p256::PublicKey,
+        public: &kem::EncapsulationKey,
         signed_path: &str,
         path: &str,
     ) -> (bool, serde_json::Value) {
@@ -1128,7 +1177,7 @@ mod tests {
             .as_secs()
             .to_string();
         let mut nonce = [0u8; 16];
-        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut nonce);
+        openssl::rand::rand_bytes(&mut nonce).unwrap();
         let nonce = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, nonce);
         let token =
             attest::tests::make_token(public, &nonce, &ts, "example.com", "GET", signed_path, b"");
