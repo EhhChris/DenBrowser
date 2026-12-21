@@ -261,9 +261,19 @@ pub(crate) mod tests {
     fn a_client_with_either_ml_kem_1024_group_connects() {
         let key = test_support::rsa_key();
         let cert = certificate("proxy.test", &key, None);
-        // The hybrid is what DenBrowser offers; the second is its list as
-        // patch 027 writes it, with the classical group the proxy ignores.
-        for groups in ["SecP384r1MLKEM1024", "SecP384r1MLKEM1024:secp384r1", "MLKEM1024"] {
+        // The hybrid alone is what DenBrowser offers a proxy (patch 027).  The
+        // two lists after it add groups the listener never selects: a
+        // classical one beside the hybrid, then a stock browser's whole list
+        // with the hybrid last, which costs a HelloRetryRequest and changes
+        // nothing else.  Each of these clients also offers TLS 1.2 and the
+        // other TLS 1.3 cipher suites, and still ends up on the profile: the
+        // listener is what enforces it, not what the client leaves out.
+        for groups in [
+            "SecP384r1MLKEM1024",
+            "SecP384r1MLKEM1024:secp384r1",
+            "X25519MLKEM768:X25519:secp256r1:secp384r1:SecP384r1MLKEM1024",
+            "MLKEM1024",
+        ] {
             assert_eq!(connect(acceptor(&key, &cert, ""), client(groups)), cnsa(), "{groups}");
         }
     }
