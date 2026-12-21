@@ -37,10 +37,10 @@ index 5936f8a8d9bd..53728f2a32ee 100644
  ; Remote Settings JSON dumps
  @RESPATH@/browser/defaults/settings
 diff --git a/modules/libpref/Preferences.cpp b/modules/libpref/Preferences.cpp
-index b6200c23171f..51e362d1ea16 100644
+index b6200c23171f..9a1ec28dd6ed 100644
 --- a/modules/libpref/Preferences.cpp
 +++ b/modules/libpref/Preferences.cpp
-@@ -3924,6 +3924,638 @@ void Preferences::SetupTelemetryPref() {
+@@ -3924,6 +3924,554 @@ void Preferences::SetupTelemetryPref() {
  
  #endif  // MOZ_WIDGET_ANDROID
  
@@ -50,7 +50,7 @@ index b6200c23171f..51e362d1ea16 100644
 +// Runs before default preference files are read, so their values cannot
 +// replace these locked defaults. Production builds exclude AutoConfig.
 +//
-+// 207 prefs locked.
++// 179 prefs locked.
 +static void SetupDenBrowserLockdown() {
 +  MOZ_ASSERT(XRE_IsParentProcess());
 +  Preferences::SetBool("browser.cache.disk.enable", false,
@@ -257,93 +257,9 @@ index b6200c23171f..51e362d1ea16 100644
 +  Preferences::SetCString("network.lna.skip-domains", "",
 +                          PrefValueKind::Default);
 +  Preferences::Lock("network.lna.skip-domains");
-+  Preferences::SetInt("security.tls.version.min", 4,
-+                      PrefValueKind::Default);
-+  Preferences::Lock("security.tls.version.min");
-+  Preferences::SetInt("security.tls.version.max", 4,
-+                      PrefValueKind::Default);
-+  Preferences::Lock("security.tls.version.max");
-+  Preferences::SetBool("security.tls.version.enable-deprecated", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.tls.version.enable-deprecated");
-+  Preferences::SetBool("security.tls.enable_kyber", true,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.tls.enable_kyber");
-+  Preferences::SetBool("security.tls13.aes_256_gcm_sha384", true,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.tls13.aes_256_gcm_sha384");
-+  Preferences::SetBool("security.tls13.aes_128_gcm_sha256", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.tls13.aes_128_gcm_sha256");
-+  Preferences::SetBool("security.tls13.chacha20_poly1305_sha256", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.tls13.chacha20_poly1305_sha256");
-+  Preferences::SetBool("security.ssl3.ecdhe_ecdsa_aes_256_gcm_sha384", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_ecdsa_aes_256_gcm_sha384");
-+  Preferences::SetBool("security.ssl3.ecdhe_rsa_aes_256_gcm_sha384", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_rsa_aes_256_gcm_sha384");
-+  Preferences::SetBool("security.ssl3.ecdhe_ecdsa_aes_128_gcm_sha256", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_ecdsa_aes_128_gcm_sha256");
-+  Preferences::SetBool("security.ssl3.ecdhe_rsa_aes_128_gcm_sha256", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_rsa_aes_128_gcm_sha256");
-+  Preferences::SetBool("security.ssl3.ecdhe_ecdsa_chacha20_poly1305_sha256", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_ecdsa_chacha20_poly1305_sha256");
-+  Preferences::SetBool("security.ssl3.ecdhe_rsa_chacha20_poly1305_sha256", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_rsa_chacha20_poly1305_sha256");
-+  Preferences::SetBool("security.ssl3.ecdhe_ecdsa_aes_256_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_ecdsa_aes_256_sha");
-+  Preferences::SetBool("security.ssl3.ecdhe_rsa_aes_256_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_rsa_aes_256_sha");
-+  Preferences::SetBool("security.ssl3.ecdhe_ecdsa_aes_128_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_ecdsa_aes_128_sha");
-+  Preferences::SetBool("security.ssl3.ecdhe_rsa_aes_128_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.ecdhe_rsa_aes_128_sha");
-+  Preferences::SetBool("security.ssl3.dhe_rsa_aes_256_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.dhe_rsa_aes_256_sha");
-+  Preferences::SetBool("security.ssl3.dhe_rsa_aes_128_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.dhe_rsa_aes_128_sha");
-+  Preferences::SetBool("security.ssl3.rsa_aes_256_gcm_sha384", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.rsa_aes_256_gcm_sha384");
-+  Preferences::SetBool("security.ssl3.rsa_aes_128_gcm_sha256", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.rsa_aes_128_gcm_sha256");
-+  Preferences::SetBool("security.ssl3.rsa_aes_256_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.rsa_aes_256_sha");
-+  Preferences::SetBool("security.ssl3.rsa_aes_128_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.rsa_aes_128_sha");
-+  Preferences::SetBool("security.ssl3.deprecated.rsa_des_ede3_sha", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.ssl3.deprecated.rsa_des_ede3_sha");
-+  Preferences::SetBool("security.tls.enable_0rtt_data", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("security.tls.enable_0rtt_data");
 +  Preferences::SetBool("network.http.http3.enable", false,
 +                       PrefValueKind::Default);
 +  Preferences::Lock("network.http.http3.enable");
-+  Preferences::SetBool("network.dns.echconfig.enabled", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("network.dns.echconfig.enabled");
-+  Preferences::SetBool("network.dns.http3_echconfig.enabled", false,
-+                       PrefValueKind::Default);
-+  Preferences::Lock("network.dns.http3_echconfig.enabled");
-+  Preferences::SetInt("security.tls.ech.grease_probability", 0,
-+                      PrefValueKind::Default);
-+  Preferences::Lock("security.tls.ech.grease_probability");
 +  Preferences::SetBool("geo.enabled", false,
 +                       PrefValueKind::Default);
 +  Preferences::Lock("geo.enabled");
@@ -679,7 +595,7 @@ index b6200c23171f..51e362d1ea16 100644
  /* static */
  already_AddRefed<Preferences> Preferences::GetInstanceForService() {
    if (sPreferences) {
-@@ -5184,6 +5816,9 @@ nsresult Preferences::InitInitialObjects(bool aIsStartup) {
+@@ -5184,6 +5732,9 @@ nsresult Preferences::InitInitialObjects(bool aIsStartup) {
    // will override the former.
    StaticPrefs::InitAll();
  

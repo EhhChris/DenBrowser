@@ -144,8 +144,8 @@ lives.
 | Branding | 009 | — | — |
 | Telemetry / diagnostics / remote rollouts | 010 | `DisableTelemetry`, `DisableFirefoxStudies`, `DisableRemoteImprovements`, `DisableFeedbackCommands` | `datareporting.policy.dataSubmissionEnabled`, `datareporting.healthreport.uploadEnabled`, `toolkit.telemetry.enabled`, `toolkit.telemetry.unified`, `app.normandy.enabled`, `app.shield.optoutstudies.enabled`, `nimbus.rollouts.enabled` |
 | Extensions (loading + install) | 011 | `ExtensionSettings: {* blocked}`, `DisableSystemAddonUpdate` | `xpinstall.enabled` |
-| Proxy TLS SPKI pinning | 012 | — | — |
-| TLS profile: TLS 1.3, AES-256-GCM, ML-KEM-1024 key exchange | 027 | — | `security.tls.version.*`, `security.tls13.*`, `security.ssl3.*`, `security.tls.enable_kyber`, `security.tls.enable_0rtt_data`, `network.http.http3.enable`, `network.dns.echconfig.enabled`, `network.dns.http3_echconfig.enabled`, `security.tls.ech.grease_probability` |
+| Proxy TLS SPKI pinning | 012 | — | `network.http.http3.enable` (the pin is not checked on HTTP/3 connections, so HTTP/3 is off) |
+| ML-KEM-1024 key exchange with a proxy (the proxy enforces the rest of the TLS profile) | 027 | — | — |
 | Sync / Firefox Accounts | 013 | `DisableFirefoxAccounts` | `identity.fxaccounts.enabled` (covered by policy) |
 | Site whitelist / blacklist | 014 | — | — |
 | Argv + env-var stripping | 015 | — | — |
@@ -214,17 +214,25 @@ compile-time switches and the baked-in bookmarks:
 
 ### Cryptographic profile (CNSA 2.0)
 
-Wherever DenBrowser picks the algorithm, it uses the CNSA 2.0 set: ML-KEM-1024
-to establish keys, AES-256 to encrypt, SHA-384 to hash. Nothing negotiates
-down, and no setting restores the P-256 / AES-128 / SHA-256 formats of earlier
-builds: a browser and a proxy from different sides of that change refuse each
-other.
+Between the browser and a proxy, DenBrowser uses the CNSA 2.0 set wherever it
+picks the algorithm: ML-KEM-1024 to establish keys, AES-256 to encrypt, SHA-384
+to hash. Nothing negotiates down, and no setting restores the P-256 / AES-128 /
+SHA-256 formats of earlier builds: a browser and a proxy from different sides
+of that change refuse each other.
+
+For TLS, the proxy is the enforcing side. Its listener refuses every protocol
+version, cipher suite and key-exchange group outside the profile, whatever a
+client offers, so the browser carries no TLS restrictions of its own. It adds
+the one thing the proxy cannot do for it: offering the ML-KEM-1024 group, which
+Firefox does not have in its list. What else the browser offers cannot be used
+against a proxy connection: the proxy never selects it, TLS 1.3 signs the
+negotiation, and the pin authenticates the proxy.
 
 | Where | What is used |
 |---|---|
 | Attestation token (patch 006, `proxy/src/attest.rs`) | ML-KEM-1024 encapsulation to the proxy's key, HKDF-SHA-384, AES-256-GCM. The request body is bound by its SHA-384. |
 | Proxy TLS pin (patch 012) | SHA-384 of the certificate's SubjectPublicKeyInfo |
-| Browser TLS (patch 027, locked prefs) | TLS 1.3 only, `TLS_AES_256_GCM_SHA384`, key exchange `SecP384r1MLKEM1024` (ML-KEM-1024 combined with ECDH P-384). No 0-RTT, HTTP/3 or ECH. |
+| Browser TLS to a proxy host (patch 027) | Key exchange `SecP384r1MLKEM1024` (ML-KEM-1024 combined with ECDH P-384), the only group offered. Versions and cipher suites are Firefox's defaults; the listener below picks TLS 1.3 and `TLS_AES_256_GCM_SHA384` from them. |
 | Proxy listener (`proxy/src/listener_tls.rs`) | TLS 1.3 only, `TLS_AES_256_GCM_SHA384`, key exchange `SecP384r1MLKEM1024` or `MLKEM1024` and nothing else, handshake signatures over SHA-384, no session tickets |
 | Proxy to upstream (`upstream_tls_profile`) | `cnsa2` by default: the listener's requirements, applied to the upstream |
 | Certificates written by `scripts/gen-*.sh` | RSA-4096 keys, signed over SHA-384 |
@@ -241,11 +249,13 @@ What it does not cover:
   signs, and has `[mtls]` clients sign, over SHA-384. RSA and ECDSA P-384 keys
   can; ECDSA P-256 and Ed25519 keys cannot, and need
   `[proxy].tls_signature_algorithms` widened (below).
-- **Hosts that are not behind a proxy.** The browser also offers plain ECDH
-  P-384, the CNSA 1.0 curve, so that an allowed site without an ML-KEM-1024
-  group stays reachable. Such a site still has to speak TLS 1.3 with
-  `TLS_AES_256_GCM_SHA384`. A proxy never takes the P-384 path: its listener
-  has no classical group.
+- **Hosts that are not behind a proxy.** An allowed site that no proxy fronts
+  is reached with stock Firefox TLS: whatever versions, cipher suites and
+  groups Firefox and the site agree on. The profile is enforced by the proxy's
+  listener, so it covers proxied traffic and nothing else.
+- **HTTP/3.** It is locked off (`network.http.http3.enable`). The proxy does
+  not serve it, and the TLS pin of patch 012 is not checked on HTTP/3
+  connections.
 - **Everything else that connects to a proxy** needs an ML-KEM-1024 group,
   which OpenSSL has from 3.5: the test tools, an attestation-bypass client, a
   monitoring probe that speaks TLS, and under `cnsa2` the upstream server.
@@ -398,7 +408,11 @@ certificate's SPKI must match the pin compiled into DenBrowser for this proxy.
 relax them: TLS 1.3, `TLS_AES_256_GCM_SHA384`, and an ML-KEM-1024 key exchange
 (`SecP384r1MLKEM1024`, which DenBrowser offers, or `MLKEM1024`). A client that
 offers less fails the handshake. That includes a stock browser, anything built
-on OpenSSL older than 3.5, and newer clients left at their default groups.
+on OpenSSL older than 3.5, and newer clients left at their default groups. A
+client that offers more, such as older versions or other cipher suites and
+groups beside these, is held to the same parameters. This is where the TLS
+profile is enforced; DenBrowser itself does not restrict what it offers beyond
+the key-exchange group.
 
 The one parameter that depends on the deployment is the handshake signature,
 because the algorithm follows from the key in a certificate. The listener
@@ -1051,6 +1065,6 @@ for navigation.
 | 024 | `windows-machine-certificate-header` | Read the current workstation certificate's public DER from the Windows managed/ordinary Personal stores, require its CN to match the local Windows hostname, and attach it as `X-DenBrowser-Machine-Cert` only on requests claimed by the attestation proxy table. Caller-supplied values are stripped to prevent spoofing and redirect leakage; no private key is opened. |
 | 025 | `protect-process-memory` | Give the main browser and Firefox-owned Windows children a protected creation-time DACL that denies ordinary same-user `PROCESS_VM_READ`, DACL rewrite, and owner rewrite opens while preserving Firefox broker IPC. Blocks Task Manager/ordinary external minidumps; custom handle duplication, creator handles, enabled debug privilege, and kernel access remain out of scope. Skipped in `--dev` builds, which skip 015 that it builds on. |
 | 026 | `restrict-remote-commands` | Hold command lines that reach a running browser through its remote window (`WM_COPYDATA`, which any same-user process can send) to the launcher's grammar: the binary alone or `-osint -url http(s)://…`, checked with patch 015's URL rules. Legacy v2 messages and every other flag (`-new-window`, `-chrome`, `-file`, …) are refused, and the sender's working directory is ignored. Synthetic input, UI Automation, and a same-user process impersonating the remote window remain out of scope. Skipped in `--dev` builds, which skip 015 that it builds on. |
-| 027 | `cnsa-tls-groups` | Replace Firefox's compiled-in TLS key-exchange group list with the CNSA set: `SecP384r1MLKEM1024` (ML-KEM-1024 with ECDH P-384), which is the only group the DenBrowser proxy accepts from a browser, then plain `secp384r1` for allowed hosts that are not behind a proxy. X25519, P-256, P-521, the finite-field groups and the ML-KEM-768 hybrid are no longer offered. TLS versions and cipher suites are locked separately in `config/mozilla.cfg` (TLS 1.3, `TLS_AES_256_GCM_SHA384`). Applied in `--dev` builds too. |
+| 027 | `cnsa-tls-groups` | On connections to hosts in the proxy table, offer `SecP384r1MLKEM1024` (ML-KEM-1024 with ECDH P-384) as the only TLS key-exchange group. It is the group the DenBrowser proxy requires, and Firefox's compiled-in list does not contain it, so a stock build cannot connect to a proxy. Connections to every other host keep Firefox's own groups, and TLS versions and cipher suites are not restricted in the browser at all: the proxy's listener enforces them. Builds on 006's proxy table. Applied in `--dev` builds too. |
 
 ---

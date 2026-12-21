@@ -45,5 +45,5 @@ that line once the patch contains real diff content.
 | Bookmarks (read-only) | `toolkit/components/places/Bookmarks.sys.mjs` |
 | Request attestation token, proxy TLS pin | `netwerk/base/DenBrowserAttest.cpp`; `security/nss.symbols` exports the NSS ML-KEM call it uses |
 | Windows machine-certificate header | `netwerk/base/DenBrowserAttest.cpp` |
-| TLS key-exchange groups | `security/manager/ssl/nsNSSIOLayer.cpp` (compiled-in list; TLS versions and cipher suites are prefs in `config/mozilla.cfg`) |
+| TLS key-exchange group offered to proxy hosts | `security/manager/ssl/nsNSSIOLayer.cpp` (a proxy-host branch in front of Firefox's compiled-in lists); the host test is `IsProxyHost()` in `netwerk/base/DenBrowserAttest.cpp` |
 | Windows process-memory DACL | `mozglue/misc/DenBrowserProcessSecurity.*`, Windows launcher and child-process creation paths |
