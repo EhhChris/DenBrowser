@@ -12,6 +12,11 @@
 #   (test/attestation/test_roundtrip.py and the proxy stress tester) can present
 #   it exactly as a real browser would.
 #
+#   Keys are RSA-4096 and certificates are signed over SHA-384.  The proxy's
+#   listener accepts handshake signatures over SHA-384 only by default (see
+#   [proxy].tls_signature_algorithms), which an RSA key satisfies as
+#   rsa_pss_rsae_sha384.
+#
 #   Unlike the attestation public key (gen-attest-key.sh) and the TLS SPKI pin
 #   (gen-proxy-tls.sh), nothing here is baked into the browser build — this is
 #   test/deployment material only.  mTLS authenticates the *user* to the proxy;
@@ -72,9 +77,9 @@ cd "$BUILD_DIR"
 
 # ── 1. CA keypair + self-signed CA cert ──────────────────────────────────────
 echo "[gen-user-cert] Generating mTLS CA (CN=$CA_CN, ${DAYS}d)..."
-openssl ecparam -name prime256v1 -genkey -noout -out user-ca.key
+openssl genrsa -out user-ca.key 4096
 chmod 600 user-ca.key
-openssl req -x509 -new -key user-ca.key -days "$DAYS" \
+openssl req -x509 -new -key user-ca.key -sha384 -days "$DAYS" \
     -subj "/CN=$CA_CN" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -82,9 +87,9 @@ openssl req -x509 -new -key user-ca.key -days "$DAYS" \
 
 # ── 2. User keypair + CSR ────────────────────────────────────────────────────
 echo "[gen-user-cert] Generating user client cert (CN=$CN, ${DAYS}d)..."
-openssl ecparam -name prime256v1 -genkey -noout -out user-cert.key
+openssl genrsa -out user-cert.key 4096
 chmod 600 user-cert.key
-openssl req -new -key user-cert.key -subj "/CN=$CN" -out user-cert.csr
+openssl req -new -key user-cert.key -sha384 -subj "/CN=$CN" -out user-cert.csr
 
 # ── 3. Sign the user cert with the CA ────────────────────────────────────────
 # clientAuth EKU marks it as a client certificate, and a matching SAN DNS entry
@@ -93,7 +98,7 @@ openssl req -new -key user-cert.key -subj "/CN=$CN" -out user-cert.csr
 # working under Git Bash on Windows.
 printf 'extendedKeyUsage=clientAuth\nkeyUsage=critical,digitalSignature\nsubjectAltName=DNS:%s\n' "$CN" > user-cert.ext
 openssl x509 -req -in user-cert.csr -CA user-ca.crt -CAkey user-ca.key \
-    -CAcreateserial -days "$DAYS" \
+    -CAcreateserial -sha384 -days "$DAYS" \
     -extfile user-cert.ext \
     -out user-cert.crt
 rm -f user-cert.csr user-cert.ext

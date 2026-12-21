@@ -84,9 +84,9 @@ cd "$BUILD_DIR"
 
 # ── 1. CA keypair + self-signed CA cert ──────────────────────────────────────
 echo "[gen-machine-cert] Generating machine CA (CN=$CA_CN, ${DAYS}d)..."
-openssl ecparam -name prime256v1 -genkey -noout -out machine-ca.key
+openssl genrsa -out machine-ca.key 4096
 chmod 600 machine-ca.key
-openssl req -x509 -new -key machine-ca.key -days "$DAYS" \
+openssl req -x509 -new -key machine-ca.key -sha384 -days "$DAYS" \
     -subj "/CN=$CA_CN" \
     -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
     -addext "keyUsage=critical,keyCertSign,cRLSign" \
@@ -94,9 +94,9 @@ openssl req -x509 -new -key machine-ca.key -days "$DAYS" \
 
 # ── 2. Machine keypair + CSR ─────────────────────────────────────────────────
 echo "[gen-machine-cert] Generating machine cert (CN=$CN, ${DAYS}d)..."
-openssl ecparam -name prime256v1 -genkey -noout -out machine-cert.key
+openssl genrsa -out machine-cert.key 4096
 chmod 600 machine-cert.key
-openssl req -new -key machine-cert.key -subj "/CN=$CN" -out machine-cert.csr
+openssl req -new -key machine-cert.key -sha384 -subj "/CN=$CN" -out machine-cert.csr
 
 # ── 3. Sign the machine cert with the CA ─────────────────────────────────────
 # No clientAuth EKU: this certificate is carried in a header, never presented in
@@ -105,7 +105,7 @@ openssl req -new -key machine-cert.key -subj "/CN=$CN" -out machine-cert.csr
 # substitution) keeps this working under Git Bash on Windows.
 printf 'keyUsage=critical,digitalSignature\nsubjectAltName=DNS:%s\n' "$CN" > machine-cert.ext
 openssl x509 -req -in machine-cert.csr -CA machine-ca.crt -CAkey machine-ca.key \
-    -CAcreateserial -days "$DAYS" \
+    -CAcreateserial -sha384 -days "$DAYS" \
     -extfile machine-cert.ext \
     -out machine-cert.crt
 rm -f machine-cert.csr machine-cert.ext

@@ -22,9 +22,25 @@
 #                 embeds its public half.
 #
 # Output:
-#   build/<name>-private.pem  — EC P-256 private key  (deploy to that proxy)
+#   build/<name>-private.pem  — ML-KEM-1024 private key, PKCS#8 PEM
+#                               (deploy to that proxy)
 #   build/<name>-public.pem   — matching public key   (not secret)
 #   build/<name>-public.der   — public key in DER form (baked into the build)
+#
+# The keypair is ML-KEM-1024 (FIPS 203), the key-establishment algorithm of
+# CNSA 2.0: the browser encapsulates a fresh secret to the public key for every
+# request, and only the proxy holding the private key can recover it.
+#
+# Requirements: OpenSSL 3.5 or later, the first release with ML-KEM.  Set
+# OPENSSL to use another binary than the "openssl" on PATH:
+#
+#   OPENSSL=/opt/openssl-3.5/bin/openssl ./scripts/gen-attest-key.sh
+#
+# Where no such OpenSSL is at hand, the script falls back to Python with a
+# "cryptography" package that has ML-KEM (set PYTHON to choose the
+# interpreter); the test clients under test/ need that package anyway.  The two
+# write the private key in different but equivalent PKCS#8 encodings, and the
+# proxy reads both.
 #
 # This script does NOT modify the Firefox source tree.  The public key reaches
 # the binary through config/site-config.json: add (or update) a "proxies" entry
@@ -89,17 +105,73 @@ if [[ -f "$PRIV" && $FORCE -eq 0 ]]; then
     exit 1
 fi
 
-# ── 1. Generate EC P-256 keypair ─────────────────────────────────────────────
-echo "[gen-attest-key] Generating EC P-256 keypair for \"$NAME\"..."
-openssl ecparam -genkey -name prime256v1 -noout -out "$PRIV"
+# ── 1. Pick a tool that has ML-KEM-1024 ──────────────────────────────────────
+OPENSSL="${OPENSSL:-openssl}"
+PYTHON="${PYTHON:-python3}"
+
+openssl_has_mlkem() {
+    "$OPENSSL" list -kem-algorithms 2>/dev/null | grep -q 'ML-KEM-1024'
+}
+python_has_mlkem() {
+    "$PYTHON" -c 'from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey' \
+        2>/dev/null
+}
+
+if openssl_has_mlkem; then
+    TOOL=openssl
+elif python_has_mlkem; then
+    TOOL=python
+else
+    echo "[gen-attest-key] ERROR: nothing here can generate an ML-KEM-1024 key." >&2
+    echo "[gen-attest-key]        \"$OPENSSL\" is $("$OPENSSL" version 2>/dev/null || echo "not installed");" >&2
+    echo "[gen-attest-key]        ML-KEM needs OpenSSL 3.5 or later.  Either point OPENSSL" >&2
+    echo "[gen-attest-key]        at a newer binary, or install a Python \"cryptography\"" >&2
+    echo "[gen-attest-key]        package with ML-KEM (pip install -U cryptography) and" >&2
+    echo "[gen-attest-key]        run this again." >&2
+    exit 1
+fi
+
+# ── 2. Generate the keypair and its public half (PEM + DER) ──────────────────
+echo "[gen-attest-key] Generating ML-KEM-1024 keypair for \"$NAME\" with $TOOL..."
+# The private key is created unreadable to anyone else, not narrowed afterwards.
+if [[ "$TOOL" == openssl ]]; then
+    (umask 077 && "$OPENSSL" genpkey -algorithm ML-KEM-1024 -out "$PRIV")
+    "$OPENSSL" pkey -in "$PRIV" -pubout -out "$PUB_PEM"
+    "$OPENSSL" pkey -in "$PRIV" -pubout -outform DER -out "$PUB_DER"
+else
+    (umask 077 && "$PYTHON" - "$PRIV" "$PUB_PEM" "$PUB_DER" <<'PY'
+import sys
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM1024PrivateKey
+
+private_path, public_pem_path, public_der_path = sys.argv[1:4]
+key = MLKEM1024PrivateKey.generate()
+with open(private_path, "wb") as f:
+    f.write(key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ))
+spki = serialization.PublicFormat.SubjectPublicKeyInfo
+with open(public_pem_path, "wb") as f:
+    f.write(key.public_key().public_bytes(serialization.Encoding.PEM, spki))
+with open(public_der_path, "wb") as f:
+    f.write(key.public_key().public_bytes(serialization.Encoding.DER, spki))
+PY
+    )
+    chmod 644 "$PUB_PEM" "$PUB_DER"
+fi
 chmod 600 "$PRIV"
 
-# ── 2. Extract public key (PEM + DER) ────────────────────────────────────────
-echo "[gen-attest-key] Extracting public key..."
-openssl ec -in "$PRIV" -pubout -out "$PUB_PEM"
-openssl ec -in "$PRIV" -pubout -outform DER -out "$PUB_DER"
-
+# An ML-KEM-1024 SubjectPublicKeyInfo is always this long: a 22-byte header and
+# the 1568-byte key.  build.sh checks the same thing before embedding it.
 KEY_SIZE=$(wc -c < "$PUB_DER" | tr -d ' ')
+if [[ "$KEY_SIZE" != 1590 ]]; then
+    echo "[gen-attest-key] ERROR: $PUB_DER is $KEY_SIZE bytes, not the 1590 of an" >&2
+    echo "[gen-attest-key]        ML-KEM-1024 public key." >&2
+    exit 1
+fi
 echo "[gen-attest-key] Public key DER: $KEY_SIZE bytes"
 
 # ── 3. Summary ────────────────────────────────────────────────────────────────
@@ -134,7 +206,8 @@ cat <<EOF
          [attestation]
          private_key = "/etc/denbrowser/$NAME-private.pem"
 
-       The proxy exits at startup if that key is missing or unparseable.
+       The proxy exits at startup if that key is missing or is not an
+       ML-KEM-1024 key.
     4. Distribute the new DenBrowser build.
     5. Old builds are now revoked for this proxy — the new private key means
        their tokens cannot be decrypted.

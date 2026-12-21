@@ -13,7 +13,7 @@
 # A deployment runs one proxy per partner application, each with its own cert,
 # so run this once per proxy with a distinct --name:
 #
-#   # Fresh self-signed cert for development:
+#   # Fresh self-signed cert for development (RSA-4096, signed over SHA-384):
 #   ./scripts/gen-proxy-tls.sh --name partner-a --host app.partner-a.example.com
 #
 #   # Existing production cert (internal CA, ACME, …):
@@ -40,9 +40,15 @@
 #
 # This script does NOT modify the Firefox source tree.  The pin reaches the
 # binary through config/site-config.json: the proxy's entry names either the
-# cert file ("tls_cert") or the hash itself ("tls_spki_sha256"), and build.sh
+# cert file ("tls_cert") or the hash itself ("tls_spki_sha384"), and build.sh
 # Step 2.5 generates the compiled-in proxy table from that.  One writer for the
 # table means what is compiled in always matches what is committed.
+#
+# The pin is the SHA-384 of the certificate's SubjectPublicKeyInfo, whatever
+# kind of key it holds.  An imported certificate's key also decides which
+# signature algorithm the proxy signs its TLS handshakes with: an RSA, ECDSA
+# P-384 or ML-DSA-87 key works with the proxy's defaults, and any other needs
+# [proxy].tls_signature_algorithms set (the proxy says so at startup).
 #
 # SECURITY NOTES:
 #   - build/ is gitignored; never commit *-tls.key.
@@ -143,7 +149,7 @@ else
     for san in "${EXTRA_SANS[@]}"; do
         SAN_LIST+=",DNS:$san"
     done
-    openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+    openssl req -x509 -newkey rsa:4096 -sha384 -nodes -days 3650 \
         -subj "/CN=$PROXY_HOST" \
         -addext "subjectAltName=$SAN_LIST" \
         -keyout "$KEY_FILE" -out "$CERT_FILE"
@@ -159,7 +165,7 @@ if ! openssl x509 -in "$CERT_FILE" -noout -subject | grep -q 'CN *='; then
     exit 1
 fi
 
-# ── 2. Extract SPKI sha256 (RFC 7469 style) ───────────────────────────────────
+# ── 2. Extract SPKI sha384 (RFC 7469 style, with SHA-384 as the digest) ──────
 # `od` rather than `xxd`: xxd ships with vim, not coreutils, so it is absent on
 # plenty of minimal Linux images and on a stock macOS without developer tools.
 # Under `set -euo pipefail` that killed this script *after* writing the cert and
@@ -167,16 +173,16 @@ fi
 # `-v` stops od from collapsing repeated bytes into a "*" line.
 SPKI_HASH_HEX=$(openssl x509 -in "$CERT_FILE" -pubkey -noout \
                 | openssl pkey -pubin -outform DER 2>/dev/null \
-                | openssl dgst -sha256 -binary \
+                | openssl dgst -sha384 -binary \
                 | od -An -v -tx1 | tr -d ' \n')
 
 SPKI_HASH_B64=$(openssl x509 -in "$CERT_FILE" -pubkey -noout \
                 | openssl pkey -pubin -outform DER 2>/dev/null \
-                | openssl dgst -sha256 -binary \
-                | openssl base64)
+                | openssl dgst -sha384 -binary \
+                | openssl base64 -A)
 
-echo "[gen-proxy-tls] SPKI sha256 (hex)    : $SPKI_HASH_HEX"
-echo "[gen-proxy-tls] SPKI sha256 (base64) : $SPKI_HASH_B64"
+echo "[gen-proxy-tls] SPKI sha384 (hex)    : $SPKI_HASH_HEX"
+echo "[gen-proxy-tls] SPKI sha384 (base64) : $SPKI_HASH_B64"
 
 cat <<EOF
 
@@ -201,7 +207,7 @@ cat <<EOF
          { "name":       "$NAME",
            "domains":    ["$PROXY_HOST"],
            "attest_key": "$NAME-public.der",
-           "tls_spki_sha256": "$SPKI_HASH_HEX" }
+           "tls_spki_sha384": "$SPKI_HASH_HEX" }
 
        "domains" is every hostname this proxy fronts; the pin applies to
        exactly those hosts and nothing else.
