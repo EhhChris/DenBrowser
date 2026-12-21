@@ -46,7 +46,10 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #     this patch does not change, and the pin of patch 012 is not checked on
 #     HTTP/3 connections either. config/mozilla.cfg locks HTTP/3 off.
 #
-# Depends on 006 (the proxy table, DenBrowserAttest.h and .cpp).
+# Depends on 006 (the proxy table, DenBrowserAttest.h and .cpp) and on 012:
+# IsProxyHost() is added next to 012's VerifyProxyPin(), so this patch does
+# not apply to a tree without it. A build that skips 012 has to skip this one
+# too, and then cannot connect to a proxy.
 #
 # FILES MODIFIED:
 #   security/manager/ssl/nsNSSIOLayer.cpp
