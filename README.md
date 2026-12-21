@@ -421,7 +421,8 @@ An RSA or ECDSA P-384 key signs with one of those. An ECDSA P-256 or Ed25519
 key cannot, and the proxy refuses to start with one in `tls_cert` and fails the
 handshake of a user who presents one. If your CA issues such certificates,
 list every algorithm to allow in `tls_signature_algorithms`, an OpenSSL
-signature-algorithm list that replaces the default:
+signature-algorithm list that replaces the default. The proxy also refuses to
+start when that list leaves out the algorithm its own key needs:
 
 ```toml
 [proxy]

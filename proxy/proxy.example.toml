@@ -180,13 +180,17 @@ tls_key = "../build/proxy-tls.key"
 #   - an ML-DSA-87 key signs as mldsa87: covered;
 #   - an ECDSA P-256 key can only sign as ecdsa_secp256r1_sha256, and an
 #     Ed25519 key only as ed25519: NOT covered.
-# With a key that is not covered in tls_cert, every handshake fails; with one
-# in a user's certificate, that user's handshake fails ("no suitable signature
-# algorithm" or "peer did not return a certificate" in the log). If your CA
+# With a key that is not covered in tls_cert, the proxy refuses to start and
+# names the algorithm to add. With one in a user's certificate, that user's
+# handshake fails ("peer did not return a certificate" in the log). If your CA
 # issues such certificates, list everything to allow, for example the default
 # plus P-256:
 #   tls_signature_algorithms = "mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:ecdsa_secp256r1_sha256"
-# A name OpenSSL does not know aborts startup.
+# A name OpenSSL does not know aborts startup, and so does a list that leaves
+# out the algorithm the key in tls_cert needs. The second check reads TLS
+# scheme names as written above; a list in OpenSSL's "ECDSA+SHA256" notation is
+# not checked, and if it does not cover the key every handshake fails with
+# "unsupported protocol" in the log.
 #
 # This restricts the signature made DURING the handshake. It does not restrict
 # the keys in a certificate chain or the algorithm its CA signed with: chains

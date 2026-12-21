@@ -84,40 +84,99 @@ pub fn apply(tls: &mut SslContextBuilder, signature_algorithms: &str) -> anyhow:
     Ok(())
 }
 
-/// Refuse a listener key that [`SIGNATURE_ALGORITHMS`] cannot sign with.
+/// The TLS signature scheme names [`check_key`] can reason about: for each one
+/// it knows which kind of key signs a TLS 1.3 handshake with it.  `rsa_pkcs1_*`
+/// is here because no key does; TLS 1.3 keeps it for the signatures inside
+/// certificates.
+const KNOWN_SCHEMES: &[&str] = &[
+    "ecdsa_secp256r1_sha256",
+    "ecdsa_secp384r1_sha384",
+    "ecdsa_secp521r1_sha512",
+    "ed25519",
+    "ed448",
+    "mldsa44",
+    "mldsa65",
+    "mldsa87",
+    "rsa_pkcs1_sha256",
+    "rsa_pkcs1_sha384",
+    "rsa_pkcs1_sha512",
+    "rsa_pss_pss_sha256",
+    "rsa_pss_pss_sha384",
+    "rsa_pss_pss_sha512",
+    "rsa_pss_rsae_sha256",
+    "rsa_pss_rsae_sha384",
+    "rsa_pss_rsae_sha512",
+];
+
+/// Refuse a listener key that the signature algorithms in force cannot sign a
+/// handshake with.
 ///
-/// OpenSSL accepts such a key and then fails every handshake with "no
-/// suitable signature algorithm", which says nothing about configuration.
-/// The check applies to the default list only: with
-/// `[proxy].tls_signature_algorithms` set, what the key needs is for the
-/// operator to have named, and OpenSSL to judge.
+/// OpenSSL accepts such a key and then fails every handshake, without saying
+/// why.  Left with no key it can sign a TLS 1.3 handshake with, it counts
+/// TLS 1.3 as unavailable on this TLS 1.3-only listener: the log says
+/// "unsupported protocol" and the client is sent a `protocol_version` alert.
+/// Nothing in that points at the key or at the setting, so the mismatch is
+/// caught here, when the proxy starts.
+///
+/// Against the default list the answer is always known.  Against a list from
+/// `[proxy].tls_signature_algorithms` it is known when every name in the list
+/// is one of [`KNOWN_SCHEMES`] and the key is of a kind listed below.  A list
+/// in OpenSSL's other notation (`ECDSA+SHA256`), or a key of another kind, is
+/// left for OpenSSL to judge.
 pub fn check_key(key: &PKeyRef<Private>, signature_algorithms: &str) -> anyhow::Result<()> {
-    if !signature_algorithms.trim().is_empty() {
+    // The schemes this key can sign a TLS 1.3 handshake with, the one of the
+    // SHA-384 profile first.  TLS 1.3 ties an ECDSA key to the hash of its
+    // curve, and an RSA key to RSASSA-PSS.
+    let signs_with: Option<&[&str]> = match key.id() {
+        Id::RSA => Some(&["rsa_pss_rsae_sha384", "rsa_pss_rsae_sha256", "rsa_pss_rsae_sha512"]),
+        Id::RSA_PSS => Some(&["rsa_pss_pss_sha384", "rsa_pss_pss_sha256", "rsa_pss_pss_sha512"]),
+        Id::EC => match key.ec_key().ok().and_then(|ec| ec.group().curve_name()) {
+            Some(Nid::SECP384R1) => Some(&["ecdsa_secp384r1_sha384"]),
+            Some(Nid::X9_62_PRIME256V1) => Some(&["ecdsa_secp256r1_sha256"]),
+            Some(Nid::SECP521R1) => Some(&["ecdsa_secp521r1_sha512"]),
+            _ => None,
+        },
+        Id::ED25519 => Some(&["ed25519"]),
+        Id::ED448 => Some(&["ed448"]),
+        _ if key.is_a(KeyType::ML_DSA_87) => Some(&["mldsa87"]),
+        _ if key.is_a(KeyType::ML_DSA_65) => Some(&["mldsa65"]),
+        _ if key.is_a(KeyType::ML_DSA_44) => Some(&["mldsa44"]),
+        _ => None,
+    };
+
+    let configured = signature_algorithms.trim();
+    let list = if configured.is_empty() { SIGNATURE_ALGORITHMS } else { configured };
+    let names: Vec<String> = list.split(':').map(|name| name.trim().to_ascii_lowercase()).collect();
+    let covered = |schemes: &[&str]| {
+        schemes.iter().any(|scheme| names.iter().any(|name| name == scheme))
+    };
+
+    if configured.is_empty() {
+        let needs = match signs_with {
+            Some(schemes) if covered(schemes) => return Ok(()),
+            Some(schemes) => schemes[0],
+            None if key.id() == Id::EC => "the algorithm for its curve",
+            None => "the algorithm for its key type",
+        };
+        anyhow::bail!(
+            "the key in [proxy].tls_key cannot sign with any of the default handshake signature \
+             algorithms ({SIGNATURE_ALGORITHMS}), so every handshake would fail — an RSA, ECDSA \
+             P-384 or ML-DSA-87 key can; to keep this key, set [proxy].tls_signature_algorithms \
+             to a list that includes {needs}"
+        )
+    }
+
+    let Some(schemes) = signs_with else {
+        return Ok(());
+    };
+    if covered(schemes) || !names.iter().all(|name| KNOWN_SCHEMES.contains(&name.as_str())) {
         return Ok(());
     }
-    // The algorithm the key would sign a TLS 1.3 handshake with, where that
-    // is one the default list leaves out.
-    let needs = match key.id() {
-        // rsa_pss_rsae_sha384 and rsa_pss_pss_sha384.
-        Id::RSA | Id::RSA_PSS => return Ok(()),
-        Id::EC => match key.ec_key().ok().and_then(|ec| ec.group().curve_name()) {
-            Some(Nid::SECP384R1) => return Ok(()),
-            Some(Nid::X9_62_PRIME256V1) => "ecdsa_secp256r1_sha256",
-            Some(Nid::SECP521R1) => "ecdsa_secp521r1_sha512",
-            _ => "the algorithm for its curve",
-        },
-        Id::ED25519 => "ed25519",
-        Id::ED448 => "ed448",
-        _ if key.is_a(KeyType::ML_DSA_87) => return Ok(()),
-        _ if key.is_a(KeyType::ML_DSA_65) => "mldsa65",
-        _ if key.is_a(KeyType::ML_DSA_44) => "mldsa44",
-        _ => "the algorithm for its key type",
-    };
     anyhow::bail!(
-        "the key in [proxy].tls_key cannot sign with any of the default handshake signature \
-         algorithms ({SIGNATURE_ALGORITHMS}), so every handshake would fail — an RSA, ECDSA \
-         P-384 or ML-DSA-87 key can; to keep this key, set [proxy].tls_signature_algorithms \
-         to a list that includes {needs}"
+        "the key in [proxy].tls_key cannot sign with any algorithm in \
+         [proxy].tls_signature_algorithms ({configured}), so every handshake would fail — \
+         add {} to the list",
+        schemes[0]
     )
 }
 
@@ -417,6 +476,61 @@ pub(crate) mod tests {
         // default list really does leave a P-256 listener unable to answer.
         let cert = certificate("proxy.test", &p256, None);
         assert!(connect(acceptor(&p256, &cert, ""), client(GROUPS)).is_err());
+    }
+
+    #[test]
+    fn a_listener_key_the_configured_algorithms_cannot_use_is_refused_at_startup() {
+        let rsa = test_support::rsa_key();
+        let p256 = ec_key(Nid::X9_62_PRIME256V1);
+        let p384 = ec_key(Nid::SECP384R1);
+        let p521 = ec_key(Nid::SECP521R1);
+
+        // Key, configured list, and the algorithm the refusal should ask for;
+        // `None` where the list covers the key.
+        let cases: [(&PKey<Private>, &str, Option<&str>); 9] = [
+            (&p256, "rsa_pss_rsae_sha384", Some("ecdsa_secp256r1_sha256")),
+            (&p256, "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384", Some("ecdsa_secp256r1_sha256")),
+            (&p256, "rsa_pss_rsae_sha384:ecdsa_secp256r1_sha256", None),
+            (&p384, "ecdsa_secp256r1_sha256", Some("ecdsa_secp384r1_sha384")),
+            (&p521, "ecdsa_secp384r1_sha384", Some("ecdsa_secp521r1_sha512")),
+            (&p521, "ecdsa_secp521r1_sha512", None),
+            (&rsa, "ecdsa_secp384r1_sha384", Some("rsa_pss_rsae_sha384")),
+            // TLS 1.3 never signs a handshake with PKCS #1 v1.5.
+            (&rsa, "rsa_pkcs1_sha384", Some("rsa_pss_rsae_sha384")),
+            (&rsa, "rsa_pss_rsae_sha256", None),
+        ];
+        for (key, list, wants) in cases {
+            let verdict = check_key(key, list);
+            match wants {
+                Some(scheme) => {
+                    let error = verdict.unwrap_err().to_string();
+                    assert!(error.contains("[proxy].tls_signature_algorithms"), "{list}: {error}");
+                    let asks = format!("add {scheme} to the list");
+                    assert!(error.contains(&asks), "{list}: {error}");
+                }
+                None => verdict.unwrap_or_else(|e| panic!("{list}: {e}")),
+            }
+            // OpenSSL has the last word, and it agrees with every verdict:
+            // the handshake fails exactly where the check refuses.
+            let cert = certificate("proxy.test", key, None);
+            let handshake = connect(acceptor(key, &cert, list), client(GROUPS));
+            assert_eq!(handshake.is_ok(), wants.is_none(), "{list}: {handshake:?}");
+        }
+
+        // A list the check cannot read is not judged.  This one is in
+        // OpenSSL's other notation and does cover the key.
+        let legacy = "ECDSA+SHA256:RSA-PSS+SHA384";
+        check_key(&p256, legacy).unwrap();
+        let cert = certificate("proxy.test", &p256, None);
+        assert_eq!(connect(acceptor(&p256, &cert, legacy), client(GROUPS)), cnsa());
+
+        // Kinds of key the handshake helper has no certificate for.
+        let ed25519 = PKey::generate_ed25519().unwrap();
+        let mldsa87 = PKey::private_key_from_seed(None, KeyType::ML_DSA_87, None, &[7; 32]).unwrap();
+        assert!(check_key(&ed25519, "rsa_pss_rsae_sha384").is_err());
+        check_key(&ed25519, "rsa_pss_rsae_sha384:ed25519").unwrap();
+        assert!(check_key(&mldsa87, "rsa_pss_rsae_sha384:ecdsa_secp384r1_sha384").is_err());
+        check_key(&mldsa87, "MLDSA87").unwrap();
     }
 
     #[test]

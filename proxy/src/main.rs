@@ -783,7 +783,7 @@ fn main() {
     let mut svc = http_proxy_service(&server.configuration, proxy);
 
     // TLS-only listener.  Browsers verify the SPKI of `tls_cert` matches
-    // a pin baked into the build (see DenBrowserAttest.cpp::kProxySpkiSha256),
+    // a pin baked into the build (the proxy table in DenBrowserAttest.cpp),
     // so a local sniffer on this machine sees ciphertext and a captured
     // attestation token cannot be replayed from outside this TLS channel.
     //
