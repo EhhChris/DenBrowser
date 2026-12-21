@@ -146,7 +146,10 @@ else
     # producing a cert with no subject at all.  MSYS_NO_PATHCONV (set at the top)
     # is what makes the plain "/CN=..." form safe under Git Bash.
     SAN_LIST="DNS:$PROXY_HOST"
-    for san in "${EXTRA_SANS[@]}"; do
+    # Written this way because bash before 4.4 (macOS ships 3.2) treats an
+    # empty array as unset, which `set -u` turns into an error when no --san
+    # was given.
+    for san in ${EXTRA_SANS[@]+"${EXTRA_SANS[@]}"}; do
         SAN_LIST+=",DNS:$san"
     done
     openssl req -x509 -newkey rsa:4096 -sha384 -nodes -days 3650 \

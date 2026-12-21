@@ -134,6 +134,9 @@ fi
 # ── 2. Generate the keypair and its public half (PEM + DER) ──────────────────
 echo "[gen-attest-key] Generating ML-KEM-1024 keypair for \"$NAME\" with $TOOL..."
 # The private key is created unreadable to anyone else, not narrowed afterwards.
+# That only holds for a file that does not exist yet: written over an old key
+# (--force), the new one would keep the old file's mode until the chmod below.
+rm -f "$PRIV" "$PUB_PEM" "$PUB_DER"
 if [[ "$TOOL" == openssl ]]; then
     (umask 077 && "$OPENSSL" genpkey -algorithm ML-KEM-1024 -out "$PRIV")
     "$OPENSSL" pkey -in "$PRIV" -pubout -out "$PUB_PEM"
