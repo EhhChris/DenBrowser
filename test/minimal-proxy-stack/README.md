@@ -17,9 +17,11 @@ from the repository root:
 ```
 
 Material generated before the move to ML-KEM-1024 keys and RSA-4096
-certificates has to be replaced: rerun each script with `--force`. The proxy
-refuses to start with an older (EC P-256) attestation key, and its listener no
-longer accepts the P-256 user certificate the older script issued.
+certificates has to be replaced. Run the four commands again, adding `--force`
+to `gen-attest-key.sh` and `gen-proxy-tls.sh`, which otherwise refuse to
+overwrite a key; the other two always replace their output. The proxy refuses
+to start with an older (EC P-256) attestation key, and its listener no longer
+accepts the P-256 user certificate the older script issued.
 
 Every TLS hop in the stack runs the profile the proxy enforces: TLS 1.3,
 `TLS_AES_256_GCM_SHA384`, and an ML-KEM-1024 key exchange. That needs OpenSSL
