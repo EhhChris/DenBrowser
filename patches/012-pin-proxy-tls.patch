@@ -7,7 +7,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # PURPOSE: Pin each attestation proxy's TLS SubjectPublicKeyInfo (SPKI) into
 #          the DenBrowser build.  When the browser opens a TLS connection to a
 #          host one of the configured proxies fronts, the leaf cert's SPKI
-#          sha256 must match that proxy's build-time pin — otherwise the
+#          sha384 must match that proxy's build-time pin — otherwise the
 #          handshake is aborted before any X-DenBrowser-* attestation header
 #          is sent.
 #
@@ -21,7 +21,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   install, no MitM stack, etc.) because the pin is independent of the
 #   system root store.
 #
-#   Combined with patch 006's v2 attestation binding (nonce + method + path
+#   Combined with patch 006's attestation binding (nonce + method + path
 #   + body), a captured token is useless both for replay (rejected by the
 #   per-process nonce cache in the proxy) and for retargeting (plaintext
 #   binds the request), and now also cannot be captured in plaintext at all
@@ -39,7 +39,12 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   Per proxy entry, the pin comes from either:
 #       "tls_cert":        "partner-a-tls.crt"   # cert file in build/
 #     or
-#       "tls_spki_sha256": "9f86d081…"           # 32-byte hash, hex or base64
+#       "tls_spki_sha384": "768412320f7b…"       # 48-byte hash, hex or base64
+#
+#   The pin is SHA-384 so that it sits at the same level as the rest of the
+#   CNSA 2.0 profile (patch 006's token, patch 027's TLS groups).  A SHA-256
+#   pin from an older site-config is rejected by build.sh, not truncated or
+#   padded: recompute it with gen-proxy-tls.sh.
 #
 #   To produce a cert (and its pin) for a proxy:
 #       ./scripts/gen-proxy-tls.sh --name partner-a          # self-signed dev
@@ -77,19 +82,19 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 
 diff --git a/netwerk/base/DenBrowserAttest.cpp b/netwerk/base/DenBrowserAttest.cpp
-index 3901a65eb6b1..b93111abbab1 100644
+index 1bed765a5012..664f78fae3b1 100644
 --- a/netwerk/base/DenBrowserAttest.cpp
 +++ b/netwerk/base/DenBrowserAttest.cpp
-@@ -32,6 +32,8 @@
+@@ -38,6 +38,8 @@
  
  #include "DenBrowserAttest.h"
  
 +#include "cert.h"
 +#include "certt.h"
  #include "keyhi.h"
+ #include "kyber.h"
  #include "mozilla/Base64.h"
- #include "mozilla/Logging.h"
-@@ -52,6 +54,7 @@
+@@ -59,6 +61,7 @@
  #include "secasn1.h"
  #include "secitem.h"
  
@@ -97,14 +102,14 @@ index 3901a65eb6b1..b93111abbab1 100644
  #include <iterator>  // std::size
  
  namespace denbrowser {
-@@ -517,4 +520,86 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
+@@ -567,4 +570,90 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
    return NS_OK;
  }
  
 +// ── Proxy SPKI pin verification ──────────────────────────────────────────────
 +//
 +// The browser refuses to complete a TLS handshake to a proxy's domain unless
-+// the leaf cert's SubjectPublicKeyInfo sha256 matches the pin recorded for
++// the leaf cert's SubjectPublicKeyInfo sha384 matches the pin recorded for
 +// that proxy in the build-time table above.  This shuts off the local-sniffer
 +// threat: a co-resident attacker on this machine sees only TLS ciphertext
 +// between the browser and a proxy, and can't impersonate one with a different
@@ -114,10 +119,14 @@ index 3901a65eb6b1..b93111abbab1 100644
 +// does not disturb the others — but it does still require a DenBrowser rebuild
 +// (see the patch header).
 +
-+// Returns NS_OK and writes 32 bytes of sha256(SubjectPublicKeyInfo) into
++// Length of a pin: one SHA-384 digest.  build.sh (Step 2.5) emits every
++// kDenProxyPin_N array in the proxy table at exactly this size.
++static constexpr size_t kSpkiPinBytes = 48;
++
++// Returns NS_OK and writes kSpkiPinBytes of sha384(SubjectPublicKeyInfo) into
 +// aOut, given the DER bytes of an X.509 certificate.
-+static nsresult Sha256OfLeafSpki(mozilla::Span<const uint8_t> aCertDer,
-+                                 uint8_t aOut[32]) {
++static nsresult Sha384OfLeafSpki(mozilla::Span<const uint8_t> aCertDer,
++                                 uint8_t aOut[kSpkiPinBytes]) {
 +  if (aCertDer.IsEmpty()) return NS_ERROR_INVALID_ARG;
 +
 +  SECItem certItem = {siBuffer,
@@ -141,7 +150,7 @@ index 3901a65eb6b1..b93111abbab1 100644
 +  if (!spkiDer) return NS_ERROR_FAILURE;
 +
 +  SECStatus rv =
-+      PK11_HashBuf(SEC_OID_SHA256, aOut, spkiDer->data, spkiDer->len);
++      PK11_HashBuf(SEC_OID_SHA384, aOut, spkiDer->data, spkiDer->len);
 +  SECITEM_FreeItem(spkiDer, PR_TRUE);
 +  return (rv == SECSuccess) ? NS_OK : NS_ERROR_FAILURE;
 +}
@@ -164,8 +173,8 @@ index 3901a65eb6b1..b93111abbab1 100644
 +    return true;
 +  }
 +
-+  uint8_t hash[32];
-+  if (NS_FAILED(Sha256OfLeafSpki(aLeafCertDer, hash))) {
++  uint8_t hash[kSpkiPinBytes];
++  if (NS_FAILED(Sha384OfLeafSpki(aLeafCertDer, hash))) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: SPKI hashing failed for host=%s (proxy "
 +             "\"%s\") — pin REJECT.",
@@ -185,7 +194,7 @@ index 3901a65eb6b1..b93111abbab1 100644
 +
  }  // namespace denbrowser
 diff --git a/netwerk/base/DenBrowserAttest.h b/netwerk/base/DenBrowserAttest.h
-index f27f77b7448f..8e4d82302b7c 100644
+index 8358a0e3bfa1..5f6e26dc2f51 100644
 --- a/netwerk/base/DenBrowserAttest.h
 +++ b/netwerk/base/DenBrowserAttest.h
 @@ -6,6 +6,8 @@
@@ -197,7 +206,7 @@ index f27f77b7448f..8e4d82302b7c 100644
  
  class nsIInputStream;
  class nsIURI;
-@@ -66,6 +68,30 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
+@@ -67,6 +69,30 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
                            nsIInputStream* aUploadStream,
                            uint64_t aUploadLength);
  
@@ -216,7 +225,7 @@ index f27f77b7448f..8e4d82302b7c 100644
 + *     build (empty table) therefore passes everything, and dev builds work
 + *     normally.
 + *   - If the matching entry has no pin configured, returns true.
-+ *   - Otherwise, decodes `aLeafCertDer`, computes sha256(SubjectPublicKeyInfo),
++ *   - Otherwise, decodes `aLeafCertDer`, computes sha384(SubjectPublicKeyInfo),
 + *     and returns true iff it matches that entry's pin.
 + *
 + * On any decode/hash failure with a configured pin, returns false

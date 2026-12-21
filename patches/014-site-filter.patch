@@ -210,7 +210,7 @@ index baf48c8f5d46..e43c9cea6329 100644
      "nsASocketHandler.h",
      "nsAsyncRedirectVerifyHelper.h",
 diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
-index eed4a1b9225a..885db4cfedd2 100644
+index fdbc2a2ad1c6..3656265afaf6 100644
 --- a/netwerk/protocol/http/nsHttpChannel.cpp
 +++ b/netwerk/protocol/http/nsHttpChannel.cpp
 @@ -6,6 +6,7 @@

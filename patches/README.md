@@ -43,5 +43,7 @@ that line once the patch contains real diff content.
 | Preferences/policies | `browser/components/enterprisepolicies/` |
 | New-tab page routing | `browser/components/about/AboutRedirector.cpp` + `components.conf` (registers `about:denbrowserhome`), `browser/modules/AboutNewTab.sys.mjs` (pins `newTabURL`), `browser/base/content/denbrowser-newtab.{html,css}` |
 | Bookmarks (read-only) | `toolkit/components/places/Bookmarks.sys.mjs` |
+| Request attestation token, proxy TLS pin | `netwerk/base/DenBrowserAttest.cpp`; `security/nss.symbols` exports the NSS ML-KEM call it uses |
 | Windows machine-certificate header | `netwerk/base/DenBrowserAttest.cpp` |
+| TLS key-exchange groups | `security/manager/ssl/nsNSSIOLayer.cpp` (compiled-in list; TLS versions and cipher suites are prefs in `config/mozilla.cfg`) |
 | Windows process-memory DACL | `mozglue/misc/DenBrowserProcessSecurity.*`, Windows launcher and child-process creation paths |

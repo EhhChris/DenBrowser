@@ -189,7 +189,8 @@ fi
 # proxy with its own keypair and TLS cert.  Reads the "proxies" array from
 # config/site-config.json and regenerates the DEN: PROXY_TABLE block in
 # DenBrowserAttest.cpp (patch 006) with, per proxy: the domains it fronts, its
-# attestation public key (patch 006), and its TLS SPKI pin (patch 012).
+# ML-KEM-1024 attestation public key (patch 006), and the SHA-384 pin of its
+# TLS SubjectPublicKeyInfo (patch 012).
 #
 # This is the ONLY writer of that block — the gen-* scripts only produce key
 # material in build/ and never touch the source tree, so what is compiled in
@@ -217,6 +218,16 @@ HOST_RE = re.compile(r'^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0
 def die(msg):
     print(f'ERROR: {msg}', file=sys.stderr)
     sys.exit(1)
+
+# DER of a SubjectPublicKeyInfo for ML-KEM-1024 (FIPS 203) up to the key bytes:
+#   SEQUENCE (1586) { SEQUENCE { OID 2.16.840.1.101.3.4.4.3 }, BIT STRING (1569)
+# followed by the 1568-byte encapsulation key.  The browser accepts no other
+# key type (see EnsureProxyKeysLoaded in DenBrowserAttest.cpp).
+MLKEM1024_SPKI_PREFIX = bytes.fromhex(
+    '30820632300b060960864801650304040303820621' '00')
+MLKEM1024_SPKI_LEN = len(MLKEM1024_SPKI_PREFIX) + 1568
+# A TLS pin is one SHA-384 digest; patch 012 compares exactly this many bytes.
+PIN_LEN = 48
 
 with open(config_path, encoding='utf-8') as f:
     config = json.load(f)
@@ -257,8 +268,9 @@ def resolve(value, kind, name):
         die(f'proxy "{name}": {kind} not found: {path}')
     return path
 
-def spki_sha256_from_cert(cert_path, name):
-    """sha256 of the cert's SubjectPublicKeyInfo (RFC 7469 style)."""
+def spki_sha384_from_cert(cert_path, name):
+    """sha384 of the cert's SubjectPublicKeyInfo (hashed as in RFC 7469, with
+    SHA-384 in place of SHA-256)."""
     try:
         pem = subprocess.run(
             ['openssl', 'x509', '-in', cert_path, '-pubkey', '-noout'],
@@ -266,26 +278,39 @@ def spki_sha256_from_cert(cert_path, name):
     except FileNotFoundError:
         die(f'proxy "{name}": openssl is not on PATH and is needed to read '
             f'tls_cert.\n       Install openssl, or paste the hash into '
-            f'"tls_spki_sha256" instead.')
+            f'"tls_spki_sha384" instead.')
     except subprocess.CalledProcessError as exc:
         die(f'proxy "{name}": openssl could not read {cert_path}: '
             f'{exc.stderr.strip()}')
     # The body of a "BEGIN PUBLIC KEY" PEM *is* the DER SubjectPublicKeyInfo.
     body = ''.join(l for l in pem.splitlines() if not l.startswith('-----'))
-    return hashlib.sha256(base64.b64decode(body)).digest()
+    return hashlib.sha384(base64.b64decode(body)).digest()
 
-def spki_sha256_from_literal(value, name):
-    """Accept the pin as 64 hex chars (with optional colons) or base64."""
+def spki_sha384_from_literal(value, name):
+    """Accept the pin as 96 hex chars (with optional colons) or base64."""
+    if not isinstance(value, str):
+        die(f'proxy "{name}": tls_spki_sha384 must be a string')
     stripped = re.sub(r'[\s:]', '', value)
-    if re.fullmatch(r'[0-9a-fA-F]{64}', stripped):
+    expected = (f'proxy "{name}": tls_spki_sha384 must be a {PIN_LEN}-byte '
+                f'sha384 as {2 * PIN_LEN} hex characters or base64, got '
+                f'{value!r}')
+    if re.fullmatch(r'[0-9a-fA-F]+', stripped):
+        # Hex.  This has to be decided before trying base64: 64 hex characters
+        # (a SHA-256 pin carried over from an older config) are also valid
+        # base64 for 48 bytes, and would otherwise be accepted as a pin that
+        # can never match.  A real base64 digest is not all hex digits.
+        if len(stripped) == 64:
+            die(f'{expected}.\n       That is a SHA-256 value; recompute the '
+                f'pin with scripts/gen-proxy-tls.sh.')
+        if len(stripped) != 2 * PIN_LEN:
+            die(expected)
         return bytes.fromhex(stripped)
     try:
         raw = base64.b64decode(stripped, validate=True)
     except Exception:
         raw = b''
-    if len(raw) != 32:
-        die(f'proxy "{name}": tls_spki_sha256 must be a 32-byte sha256 as 64 '
-            f'hex characters or base64, got {value!r}')
+    if len(raw) != PIN_LEN:
+        die(expected)
     return raw
 
 def c_bytes(raw, per_line=12):
@@ -339,22 +364,36 @@ for raw_entry in proxies:
             f'(expected first byte 0x30).\n'
             f'       Point at the .der written by scripts/gen-attest-key.sh '
             f'--name {name}, not the .pem.')
-    if len(key_der) != 91:
-        print(f'[build] WARNING: proxy "{name}": attestation key is '
-              f'{len(key_der)} bytes; an EC P-256 SPKI is normally 91. '
-              f'Verify it is a P-256 key.')
+    if (len(key_der) != MLKEM1024_SPKI_LEN
+            or not key_der.startswith(MLKEM1024_SPKI_PREFIX)):
+        what = ('an EC P-256 key, which the previous token format used'
+                if len(key_der) == 91 else f'{len(key_der)} bytes of some '
+                'other key type')
+        die(f'proxy "{name}": {attest_key} is not an ML-KEM-1024 public key '
+            f'({what}).\n'
+            f'       The browser attests with ML-KEM-1024 only and would send '
+            f'this proxy\'s traffic unattested.\n'
+            f'       Generate a key with scripts/gen-attest-key.sh --name '
+            f'{name} --force and install the\n'
+            f'       new private key on the proxy.')
 
-    if raw_entry.get('tls_cert') and raw_entry.get('tls_spki_sha256'):
-        die(f'proxy "{name}": set only one of "tls_cert" / "tls_spki_sha256"')
+    if 'tls_spki_sha256' in raw_entry:
+        die(f'proxy "{name}": "tls_spki_sha256" is no longer accepted — the '
+            f'pin is SHA-384 now.\n'
+            f'       Replace it with "tls_spki_sha384" (scripts/gen-proxy-tls.sh '
+            f'prints the value), or name the\n'
+            f'       certificate in "tls_cert" and let the build compute it.')
+    if raw_entry.get('tls_cert') and raw_entry.get('tls_spki_sha384'):
+        die(f'proxy "{name}": set only one of "tls_cert" / "tls_spki_sha384"')
     if raw_entry.get('tls_cert'):
-        pin = spki_sha256_from_cert(
+        pin = spki_sha384_from_cert(
             resolve(raw_entry['tls_cert'], 'tls_cert', name), name)
-    elif raw_entry.get('tls_spki_sha256'):
-        pin = spki_sha256_from_literal(raw_entry['tls_spki_sha256'], name)
+    elif raw_entry.get('tls_spki_sha384'):
+        pin = spki_sha384_from_literal(raw_entry['tls_spki_sha384'], name)
     else:
         pin = None
         print(f'[build] WARNING: proxy "{name}" has no "tls_cert" or '
-              f'"tls_spki_sha256" — its TLS hop is NOT pinned, so a MITM with '
+              f'"tls_spki_sha384" — its TLS hop is NOT pinned, so a MITM with '
               f'a trusted cert could read its attestation headers.')
 
     entries.append({'name': name, 'domains': normalized, 'key': key_der,
@@ -386,7 +425,7 @@ for i, entry in enumerate(entries):
     out.append(c_bytes(entry['key']))
     out.append('};')
     if entry['pin'] is not None:
-        out.append(f'static const uint8_t kDenProxyPin_{i}[32] = {{')
+        out.append(f'static const uint8_t kDenProxyPin_{i}[{PIN_LEN}] = {{')
         out.append(c_bytes(entry['pin']))
         out.append('};')
 out.append('static const DenProxyEntry kDenProxies[] = {')
@@ -401,6 +440,13 @@ out.append('// ── DEN END: PROXY_TABLE ──')
 
 with open(src_path, encoding='utf-8') as f:
     content = f.read()
+# The table only means something to the code it was generated for.  A tree
+# still carrying an older patch 006 (only possible with --skip-patches) would
+# compile, then fail every attestation and every pin check at run time.
+if '"denbrowser-attest:v3\\n"' not in content:
+    die(f'{src_path} does not implement the v3 attestation token.\n'
+        '       The source tree carries an older patch 006; run the build '
+        'without --skip-patches so the current patches are applied.')
 pattern = re.compile(r'// ── DEN: PROXY_TABLE ──.*?// ── DEN END: PROXY_TABLE ──',
                      re.DOTALL)
 new_content, n = pattern.subn(lambda _: '\n'.join(out), content)

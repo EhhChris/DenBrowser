@@ -1,0 +1,105 @@
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# PATCH: 027-cnsa-tls-groups
+#
+# PURPOSE: Restrict the TLS key-exchange groups the browser offers to the CNSA
+#          set. Firefox's list is compiled in, not a preference: X25519MLKEM768,
+#          X25519, P-256, P-384, P-521, ffdhe2048, ffdhe3072. Only P-384 in it
+#          is a CNSA group, it is never the first choice, and there is no
+#          ML-KEM-1024 group at all — so a stock build cannot complete a
+#          handshake with the DenBrowser proxy, whose listener accepts
+#          ML-KEM-1024 key establishment only.
+#
+# BEHAVIOR:
+#   - supported_groups becomes SecP384r1MLKEM1024 (4589 / 0x11ED) followed by
+#     secp384r1 (24). SecP384r1MLKEM1024 is the hybrid of ML-KEM-1024
+#     (FIPS 203) with ECDH P-384. The NSS this ESR ships implements it;
+#     Firefox simply never lists it.
+#   - The ClientHello carries a key share for each of the two, so a server
+#     without the hybrid selects P-384 without a HelloRetryRequest.
+#   - security.tls.enable_kyber still gates the hybrid, as it gates Firefox's
+#     own. config/mozilla.cfg locks it on. With it off only secp384r1 is
+#     offered, and the DenBrowser proxy refuses the handshake.
+#   - Nothing else is touched. Protocol versions and cipher suites are
+#     preferences, locked in config/mozilla.cfg (compiled in by patch 017) to
+#     TLS 1.3 with TLS_AES_256_GCM_SHA384.
+#
+# WHY P-384 STAYS IN THE LIST:
+#   A deployment's site filter can allow hosts that are not behind a
+#   DenBrowser proxy (an identity provider, for instance), and few servers
+#   offer a 1024-level ML-KEM group yet. ECDH P-384 is the CNSA 1.0 curve and
+#   keeps those hosts reachable. It does not weaken the proxy hop: the
+#   proxy's listener has no classical group to fall back to
+#   (proxy/src/listener_tls.rs), and TLS 1.3 authenticates the negotiation.
+#   To forbid classical key exchange everywhere, delete ssl_grp_ec_secp384r1
+#   from the first list.
+#
+# LIMITATIONS:
+#   - NSS has no pure ML-KEM-1024 TLS group, so the browser always uses the
+#     hybrid. (The proxy accepts pure MLKEM1024 as well, for other clients.)
+#   - HTTP/3 takes its groups from neqo (netwerk/socket/neqo_glue), which
+#     this patch does not change. config/mozilla.cfg locks HTTP/3 off.
+#   - The signature schemes the browser accepts from a server are unchanged.
+#     Which one a server uses follows from its certificate's key, and those
+#     certificates come from CAs outside this project's control.
+#
+# FILES MODIFIED:
+#   security/manager/ssl/nsNSSIOLayer.cpp
+#       — nsSSLIOLayerSetOptions(): both named-group lists.
+
+
+diff --git a/security/manager/ssl/nsNSSIOLayer.cpp b/security/manager/ssl/nsNSSIOLayer.cpp
+index 46de961b37f6..d31a768391ff 100644
+--- a/security/manager/ssl/nsNSSIOLayer.cpp
++++ b/security/manager/ssl/nsNSSIOLayer.cpp
+@@ -1582,33 +1582,37 @@ static nsresult nsSSLIOLayerSetOptions(PRFileDesc* fd, bool forSTARTTLS,
+   // Include a modest set of named groups in supported_groups and determine how
+   // many key shares to send. Please change getKeaGroupName in
+   // nsNSSCallbacks.cpp when changing the lists here.
++  //
++  // DenBrowser: CNSA 2.0 key establishment. Offer the hybrid
++  // SecP384r1MLKEM1024 (ML-KEM-1024 combined with ECDH P-384) and, for servers
++  // that do not have it yet, ECDH P-384 alone, which is the one curve CNSA 1.0
++  // allows. X25519, P-256, P-521, the finite-field groups and the ML-KEM-768
++  // hybrid are not offered. The DenBrowser proxy accepts the hybrid only, so
++  // the P-384 fallback can only ever be taken with some other server.
+   unsigned int additional_shares =
+       StaticPrefs::security_tls_client_hello_send_p256_keyshare();
+   if (StaticPrefs::security_tls_enable_kyber() &&
+       range.max >= SSL_LIBRARY_VERSION_TLS_1_3) {
+-    const SSLNamedGroup namedGroups[] = {
+-        ssl_grp_kem_mlkem768x25519, ssl_grp_ec_curve25519, ssl_grp_ec_secp256r1,
+-        ssl_grp_ec_secp384r1,       ssl_grp_ec_secp521r1,  ssl_grp_ffdhe_2048,
+-        ssl_grp_ffdhe_3072};
++    const SSLNamedGroup namedGroups[] = {ssl_grp_kem_secp384r1mlkem1024,
++                                         ssl_grp_ec_secp384r1};
+     if (SECSuccess !=
+         SSL_NamedGroupConfig(fd, namedGroups, std::size(namedGroups))) {
+       return NS_ERROR_FAILURE;
+     }
+     additional_shares += 1;
+   } else {
+-    const SSLNamedGroup namedGroups[] = {
+-        ssl_grp_ec_curve25519, ssl_grp_ec_secp256r1, ssl_grp_ec_secp384r1,
+-        ssl_grp_ec_secp521r1,  ssl_grp_ffdhe_2048,   ssl_grp_ffdhe_3072};
+-    // Skip the |ssl_grp_kem_mlkem768x25519| entry.
++    const SSLNamedGroup namedGroups[] = {ssl_grp_ec_secp384r1};
++    // Skip the |ssl_grp_kem_secp384r1mlkem1024| entry.
+     if (SECSuccess !=
+         SSL_NamedGroupConfig(fd, namedGroups, std::size(namedGroups))) {
+       return NS_ERROR_FAILURE;
+     }
+   }
+ 
+-  // If additional_shares == 2, send mlkem768x25519, x25519, and p256.
+-  // If additional_shares == 1, send {mlkem768x25519, x25519} or {x25519, p256}.
+-  // If additional_shares == 0, send x25519.
++  // DenBrowser: additional_shares is 1 or 2 with the hybrid enabled and 0 or 1
++  // without it. Either way that covers every group in the list above, so the
++  // ClientHello carries key shares for {secp384r1mlkem1024, secp384r1} or for
++  // {secp384r1}, and a server without ML-KEM-1024 needs no HelloRetryRequest.
+   if (SECSuccess != SSL_SendAdditionalKeyShares(fd, additional_shares)) {
+     return NS_ERROR_FAILURE;
+   }

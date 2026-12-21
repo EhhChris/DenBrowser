@@ -2,9 +2,10 @@ This Source Code Form is subject to the terms of the Mozilla Public
 License, v. 2.0. If a copy of the MPL was not distributed with this
 file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-# PATCH: 006-attest-requests  (v2 — nonce + body binding; multi-proxy)
+# PATCH: 006-attest-requests  (v3 — CNSA 2.0 primitives; nonce + body binding;
+#        multi-proxy)
 #
-# PURPOSE: Attach a per-request ECIES attestation token to outbound HTTP(S)
+# PURPOSE: Attach a per-request encrypted attestation token to outbound HTTP(S)
 #          requests bound for a DenBrowser proxy (Pingora-based; see proxy/)
 #          so the proxy can attempt to verify that traffic originated from a
 #          genuine DenBrowser browser build, *and* that the captured headers
@@ -31,7 +32,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #       { "name":       "partner-b",
 #         "domains":    ["partner-b.example.com"],
 #         "attest_key": "partner-b-public.der",
-#         "tls_spki_sha256": "…" }
+#         "tls_spki_sha384": "…" }
 #     ]
 #
 #   For each request, AddAttestHeaders() looks the URI's host up in that table
@@ -50,7 +51,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # KEY MODEL (private keys live on the proxies, never in the browser):
 #
-#   Each proxy holds:  ECDSA P-256 private key  (long-lived, rotate on breach)
+#   Each proxy holds:  ML-KEM-1024 private key  (long-lived, rotate on breach)
 #   Browser embeds:    matching SPKI public key per proxy (new set per build)
 #
 #   For each new DenBrowser release:
@@ -77,19 +78,26 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   are completely untouched.  The proxy strips X-DenBrowser-* after verification;
 #   downstream servers never see them.
 #
-# CRYPTOGRAPHIC PROTOCOL (ECIES — Elliptic-Curve Integrated Encryption):
+# CRYPTOGRAPHIC PROTOCOL (KEM + AEAD, every primitive at the CNSA 2.0 level):
+#
+#   Key establishment: ML-KEM-1024 (FIPS 203)
+#   Key derivation:    HKDF (RFC 5869) with SHA-384
+#   Encryption:        AES-256-GCM, 96-bit IV, 128-bit tag
+#   Body binding:      SHA-384
 #
 #   Per-request browser side:
 #     0. Resolve the request host to a proxy table entry; if none claims it,
 #        send the request unmodified and stop here.
-#     1. Generate a fresh ephemeral EC P-256 keypair (ephem_priv, ephem_pub).
-#     2. ECDH(ephem_priv, proxy_pub) → 32-byte raw shared secret Z, where
-#        proxy_pub is *that entry's* public key.
-#     3. ANSI X9.63 KDF: SHA-256(Z || 0x00000001) → take first 16 bytes
-#        as an AES-128 key  K_enc.
+#     1. ML-KEM-1024.Encaps(proxy_pub) → 1568-byte ciphertext kem_ct and a
+#        32-byte shared secret Z, where proxy_pub is *that entry's* public
+#        key.  Encapsulation is randomized, so every request gets a fresh Z.
+#     2. HKDF-SHA-384(ikm = Z, no salt,
+#                     info = "denbrowser-attest:v3 aes-256-gcm key")
+#        → 32-byte AES-256 key  K_enc.
+#     3. K_enc encrypts this one token and is then discarded.
 #     4. Generate random 12-byte IV.
 #     5. Generate random 16-byte nonce  N.
-#     6. Compute  body_hash = sha256(request_body)  in lowercase hex.
+#     6. Compute  body_hash = sha384(request_body)  in lowercase hex.
 #        EXCEPTION — large uploads: if the upload body exceeds kMaxBoundBodyBytes
 #        (or the stream cannot be cloned to hash it), the body field is set to
 #        the literal "unbound" instead of a hash.  The proxy then streams the
@@ -97,10 +105,18 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #        and method/host/path binding still apply; only per-body integrity is
 #        dropped for these large uploads.
 #     7. Build the canonical plaintext:
-#          "denbrowser-attest:v2\n<base64(N)>\n<ts>\n<host>\n<method>\n<path>\n<body_hash>"
+#          "denbrowser-attest:v3\n<base64(N)>\n<ts>\n<host>\n<method>\n<path>\n<body_hash>"
 #          (the final field is the literal "unbound" for large uploads)
-#     8. AES-128-GCM-Encrypt(K_enc, IV, plaintext) → ciphertext || 16-byte tag.
-#     9. token = base64( ephem_pub(65) || IV(12) || ciphertext_and_tag )
+#     8. AES-256-GCM-Encrypt(K_enc, IV, plaintext) → ciphertext || 16-byte tag.
+#     9. token = base64( kem_ct(1568) || IV(12) || ciphertext_and_tag )
+#
+#   The token is about 1.8 KB raw (2.4 KB of base64) per request, up from
+#   roughly 0.3 KB with the P-256 scheme this replaces: the ML-KEM-1024
+#   ciphertext is 1568 bytes where an ephemeral P-256 point was 65.
+#
+#   There is no version negotiation and no fallback.  The proxy accepts only
+#   this format, and the browser refuses to use an embedded key that is not
+#   ML-KEM-1024, so a build and a proxy that disagree fail closed (403).
 #
 #   Headers added:
 #     X-DenBrowser-Ts:    Unix timestamp, whole seconds.
@@ -111,9 +127,11 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #     1. Read X-DenBrowser-Ts; reject (403) if |now – ts| > 30 s.
 #     2. Decode X-DenBrowser-Nonce; reject if length ≠ 16 bytes.
 #     3. Peek the per-nonce replay cache; reject (403) if already present.
-#     4. Decode token, ECDH + KDF, AES-128-GCM decrypt.  A token minted for a
-#        different partner's proxy simply fails to decrypt here — each proxy
-#        only holds its own private key.
+#     4. Decode token, ML-KEM-1024 decapsulation + HKDF-SHA-384, AES-256-GCM
+#        decrypt.  A token minted for a different partner's proxy simply fails
+#        to decrypt here — each proxy only holds its own private key, and
+#        ML-KEM decapsulation of a foreign ciphertext yields an unrelated
+#        secret, so the GCM tag does not verify.
 #     5. Compare every plaintext field (prefix, nonce, ts, host, method, path)
 #        against the request the proxy actually received.  Reject on mismatch.
 #     6. If the body_hash field is a hash: buffer the request body, hash it,
@@ -130,10 +148,11 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   on the same host for the next ~30 s — including different methods,
 #   different bodies, and different endpoints.
 #
-#   v2 binds  (nonce, ts, host, method, path, body_hash)  inside the
+#   v2 bound  (nonce, ts, host, method, path, body_hash)  inside the
 #   GCM-authenticated plaintext, *and* the proxy maintains a per-nonce LRU
 #   keyed by the 16 random bytes that survives for slightly longer than the
-#   drift window.  As a result:
+#   drift window.  v3 keeps that binding and the replay cache exactly as they
+#   were; it changes only the primitives underneath (see above).  As a result:
 #
 #     - Captured headers cannot be used for a different request — every
 #       request semantic is in the authenticated plaintext.
@@ -149,6 +168,11 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   netwerk/base/DenBrowserAttest.cpp
 #
 # FILES MODIFIED:
+#   security/nss.symbols
+#       — export PK11_Encapsulate.  Where Firefox folds NSS into one library
+#         (Windows, macOS, Android) only the symbols listed there are exported,
+#         and nothing else in Gecko calls the ML-KEM encapsulation entry point,
+#         so without this line libxul fails to link.
 #   netwerk/protocol/http/nsHttpChannel.cpp
 #       — include DenBrowserAttest.h, call denbrowser::AddAttestHeaders() at
 #         end of SetupChannelForTransaction() before return NS_OK,
@@ -160,26 +184,32 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 diff --git a/netwerk/base/DenBrowserAttest.cpp b/netwerk/base/DenBrowserAttest.cpp
 new file mode 100644
-index 000000000000..3901a65eb6b1
+index 000000000000..1bed765a5012
 --- /dev/null
 +++ b/netwerk/base/DenBrowserAttest.cpp
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,570 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 +
-+// DenBrowser per-request ECIES attestation header injector — v2 protocol.
++// DenBrowser per-request attestation header injector — v3 protocol
++// (ML-KEM-1024 key encapsulation, HKDF-SHA-384, AES-256-GCM).
 +//
 +// Adds three HTTP headers to every outbound HTTP/HTTPS request:
 +//
 +//   X-DenBrowser-Ts:    current Unix timestamp (seconds, decimal string).
 +//   X-DenBrowser-Nonce: base64( 16 random bytes ), fresh per request.
-+//   X-DenBrowser-Token: base64( ephem_pub(65) || IV(12) || AES-128-GCM-ct ).
++//   X-DenBrowser-Token: base64( kem_ct(1568) || IV(12) || AES-256-GCM-ct ).
 +//
 +// The ciphertext decrypts to a canonical plaintext that binds the request
 +// to its method, host, path, and body hash:
 +//
-+//   "denbrowser-attest:v2\n<nonce_b64>\n<ts>\n<host>\n<method>\n<path>\n<sha256_hex>"
++//   "denbrowser-attest:v3\n<nonce_b64>\n<ts>\n<host>\n<method>\n<path>\n<sha384_hex>"
++//
++// kem_ct is an ML-KEM-1024 (FIPS 203) ciphertext encapsulated against the
++// proxy's public key.  The AES-256 key is HKDF-SHA-384 of the encapsulated
++// shared secret, so only the holder of that proxy's private key can derive it.
++// Every primitive is at the CNSA 2.0 level; the proxy accepts no older format.
 +//
 +// Replaying the captured (Ts, Nonce, Token) triple in a different request
 +// now fails because:
@@ -199,6 +229,7 @@ index 000000000000..3901a65eb6b1
 +#include "DenBrowserAttest.h"
 +
 +#include "keyhi.h"
++#include "kyber.h"
 +#include "mozilla/Base64.h"
 +#include "mozilla/Logging.h"
 +#include "mozilla/StaticMutex.h"
@@ -225,7 +256,7 @@ index 000000000000..3901a65eb6b1
 +using mozilla::UniqueCERTSubjectPublicKeyInfo;
 +using mozilla::UniquePK11SlotInfo;
 +using mozilla::UniquePK11SymKey;
-+using mozilla::UniqueSECKEYPrivateKey;
++using mozilla::UniqueSECItem;
 +using mozilla::UniqueSECKEYPublicKey;
 +
 +static mozilla::LazyLogModule sLog("DenBrowserAttest");
@@ -238,11 +269,11 @@ index 000000000000..3901a65eb6b1
 +// rather than assuming a single global proxy.
 +//
 +// Each entry pairs the domains a proxy serves with:
-+//   - mAttestKey — SubjectPublicKeyInfo DER of that proxy's EC P-256
++//   - mAttestKey — SubjectPublicKeyInfo DER of that proxy's ML-KEM-1024
 +//     attestation public key.  Its private half stays on the proxy and never
-+//     belongs in this file.  A valid P-256 SPKI blob is 91 bytes, first byte
-+//     0x30 (ASN.1 SEQUENCE).
-+//   - mSpkiPin — sha256 of that proxy's TLS server-cert SubjectPublicKeyInfo,
++//     belongs in this file.  A valid ML-KEM-1024 SPKI blob is 1590 bytes,
++//     first byte 0x30 (ASN.1 SEQUENCE).
++//   - mSpkiPin — sha384 of that proxy's TLS server-cert SubjectPublicKeyInfo,
 +//     used by patch 012's VerifyProxyPin().  Null when the deployment has not
 +//     pinned this proxy.
 +//
@@ -277,7 +308,7 @@ index 000000000000..3901a65eb6b1
 +  // Attestation public key (SPKI DER) and its length.
 +  const uint8_t* mAttestKey;
 +  uint32_t mAttestKeyLen;
-+  // 32-byte sha256(SPKI) TLS pin, or null when this proxy is not pinned.
++  // 48-byte sha384(SPKI) TLS pin, or null when this proxy is not pinned.
 +  // Read only by patch 012; harmlessly unused when that patch is skipped.
 +  const uint8_t* mSpkiPin;
 +};
@@ -294,11 +325,15 @@ index 000000000000..3901a65eb6b1
 +// this, so a generated table of any length needs no other change here.
 +static constexpr size_t kDenProxySlots = std::size(kDenProxies);
 +
-+// ── P-256 curve params for ephemeral keygen ───────────────────────────────────
-+// DER encoding of OID prime256v1 (1.2.840.10045.3.1.7):
-+//   06 08 2a 86 48 ce 3d 03 01 07
-+static const uint8_t kP256OidDer[] = {0x06, 0x08, 0x2a, 0x86, 0x48,
-+                                      0xce, 0x3d, 0x03, 0x01, 0x07};
++// ── Token key derivation parameters ───────────────────────────────────────────
++// Part of the wire contract with the proxy's verifier (proxy/src/attest.rs):
++// both sides must derive the same AES key from the ML-KEM shared secret, so a
++// change to either value is a protocol change and needs a new version label.
++//
++// kKdfInfo is HKDF's "info" input (sent without its terminating NUL).  It ties
++// the derived key to this protocol version and to its single use.
++static constexpr char kKdfInfo[] = "denbrowser-attest:v3 aes-256-gcm key";
++static constexpr int kAesKeyBytes = 32;  // AES-256
 +
 +// ── Host → proxy lookup ───────────────────────────────────────────────────────
 +
@@ -357,7 +392,7 @@ index 000000000000..3901a65eb6b1
 +  for (size_t i = 0; kDenProxies[i].mName; ++i) {
 +    const DenProxyEntry& entry = kDenProxies[i];
 +
-+    // Valid P-256 SPKI DER starts with 0x30 (ASN.1 SEQUENCE).
++    // Valid SPKI DER starts with 0x30 (ASN.1 SEQUENCE).
 +    if (!entry.mAttestKey || entry.mAttestKeyLen == 0 ||
 +        entry.mAttestKey[0] != 0x30) {
 +      MOZ_LOG(sLog, mozilla::LogLevel::Error,
@@ -380,7 +415,7 @@ index 000000000000..3901a65eb6b1
 +      continue;
 +    }
 +
-+    SECKEYPublicKey* key = SECKEY_ExtractPublicKey(spki.get());
++    UniqueSECKEYPublicKey key(SECKEY_ExtractPublicKey(spki.get()));
 +    if (!key) {
 +      MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +              ("DenBrowserAttest: SECKEY_ExtractPublicKey failed for proxy "
@@ -389,7 +424,22 @@ index 000000000000..3901a65eb6b1
 +      continue;
 +    }
 +
-+    sProxyPubKeys[i] = key;
++    // ML-KEM-1024 is the only key this protocol version encapsulates to.  Any
++    // other key (a P-256 key left over from an older site-config, a smaller
++    // ML-KEM parameter set) is refused rather than used: that proxy's traffic
++    // then goes out unattested and the proxy rejects it, which is loud, where
++    // attesting at a lower strength than the deployment asked for is silent.
++    if (key->keyType != kyberKey || key->u.kyber.params != params_ml_kem1024 ||
++        key->u.kyber.publicValue.len != MLKEM1024_PUBLIC_KEY_BYTES) {
++      MOZ_LOG(sLog, mozilla::LogLevel::Error,
++              ("DenBrowserAttest: the attestation key of proxy \"%s\" is not "
++               "an ML-KEM-1024 public key — its traffic will NOT be attested.  "
++               "Regenerate it with scripts/gen-attest-key.sh and rebuild.",
++               entry.mName));
++      continue;
++    }
++
++    sProxyPubKeys[i] = key.release();
 +  }
 +}
 +
@@ -404,7 +454,7 @@ index 000000000000..3901a65eb6b1
 +}
 +
 +// ── Body hashing ──────────────────────────────────────────────────────────────
-+// Returns lowercase hex SHA-256 of the request body.  Clones the upload stream
++// Returns lowercase hex SHA-384 of the request body.  Clones the upload stream
 +// so the original is left untouched and the actual upload sends the same bytes
 +// the proxy will hash on its side.  A null stream correctly hashes as empty;
 +// clone, read, or hash failures are returned to the caller rather than silently
@@ -414,7 +464,7 @@ index 000000000000..3901a65eb6b1
 +  nsCOMPtr<nsICryptoHash> hasher =
 +      do_CreateInstance("@mozilla.org/security/hash;1");
 +  if (!hasher) return NS_ERROR_FAILURE;
-+  nsresult rv = hasher->Init(nsICryptoHash::SHA256);
++  nsresult rv = hasher->Init(nsICryptoHash::SHA384);
 +  NS_ENSURE_SUCCESS(rv, rv);
 +
 +  if (aUploadStream) {
@@ -468,7 +518,7 @@ index 000000000000..3901a65eb6b1
 +static bool ShouldSkipBodyHash(nsIInputStream* aUploadStream,
 +                               uint64_t aUploadLength) {
 +  if (!aUploadStream) {
-+    return false;  // No body: sha256("") is correct and trivial to bind.
++    return false;  // No body: sha384("") is correct and trivial to bind.
 +  }
 +
 +  // mReqContentLength is populated when Firefox normalizes the upload stream,
@@ -555,7 +605,7 @@ index 000000000000..3901a65eb6b1
 +      reinterpret_cast<const char*>(nonceBytes), sizeof(nonceBytes), nonceB64);
 +  if (NS_FAILED(nsrv)) return NS_OK;
 +
-+  // ── 7. Body binding (sha256 hex, or the "unbound" sentinel) ──────────────
++  // ── 7. Body binding (sha384 hex, or the "unbound" sentinel) ──────────────
 +  nsAutoCString bodyHex;
 +  if (ShouldSkipBodyHash(aUploadStream, aUploadLength)) {
 +    // Large / unhashable upload: emit the authenticated "unbound" marker and
@@ -569,7 +619,7 @@ index 000000000000..3901a65eb6b1
 +
 +  // ── 8. Canonical plaintext ───────────────────────────────────────────────
 +  nsAutoCString plaintext;
-+  plaintext.AppendLiteral("denbrowser-attest:v2\n");
++  plaintext.AppendLiteral("denbrowser-attest:v3\n");
 +  plaintext.Append(nonceB64);
 +  plaintext.Append('\n');
 +  plaintext.Append(tsStr);
@@ -582,7 +632,12 @@ index 000000000000..3901a65eb6b1
 +  plaintext.Append('\n');
 +  plaintext.Append(bodyHex);
 +
-+  // ── 9. Ephemeral EC P-256 keypair ────────────────────────────────────────
++  // ── 9. ML-KEM-1024 encapsulation against the proxy's public key ──────────
++  // PK11_Encapsulate needs the key to live in a PKCS #11 slot, and importing
++  // one records the slot and object handle inside the SECKEYPublicKey.  The
++  // cached key is shared by every request on every thread, so it is never
++  // imported itself: each request imports a private copy, and destroying the
++  // copy releases the session object again.
 +  UniquePK11SlotInfo slot(PK11_GetInternalSlot());
 +  if (!slot) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
@@ -590,35 +645,55 @@ index 000000000000..3901a65eb6b1
 +    return NS_OK;
 +  }
 +
-+  SECItem curveParams = {siBuffer, const_cast<uint8_t*>(kP256OidDer),
-+                         static_cast<unsigned int>(sizeof(kP256OidDer))};
-+  SECKEYPublicKey* ephemPubRaw = nullptr;
-+  UniqueSECKEYPrivateKey ephemPriv(
-+      PK11_GenerateKeyPair(slot.get(), CKM_EC_KEY_PAIR_GEN, &curveParams,
-+                           &ephemPubRaw, PR_FALSE, PR_FALSE, nullptr));
-+  UniqueSECKEYPublicKey ephemPub(ephemPubRaw);
-+
-+  if (!ephemPriv || !ephemPub) {
++  UniqueSECKEYPublicKey kemKey(SECKEY_CopyPublicKey(proxyPubKey));
++  if (!kemKey ||
++      PK11_ImportPublicKey(slot.get(), kemKey.get(), PR_FALSE) ==
++          CK_INVALID_HANDLE) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
-+            ("DenBrowserAttest: PK11_GenerateKeyPair failed."));
++            ("DenBrowserAttest: importing the proxy's ML-KEM-1024 key failed."));
 +    return NS_OK;
 +  }
 +
-+  // ── 10. ECDH + ANSI X9.63 KDF → 128-bit AES key ───────────────────────────
-+  UniquePK11SymKey aesKey(PK11_PubDeriveWithKDF(
-+      ephemPriv.get(), proxyPubKey,
-+      PR_FALSE,  // isSender (value ignored for CKM_ECDH1_DERIVE)
-+      nullptr,   // randomA
-+      nullptr,   // randomB
-+      CKM_ECDH1_DERIVE, CKM_AES_GCM, CKA_ENCRYPT,
-+      16,              // 128-bit key
-+      CKD_SHA256_KDF,  // ANSI X9.63 with SHA-256
-+      nullptr,         // sharedData (none)
-+      nullptr));       // wincx
++  // The shared secret stays inside the token as a sensitive session key whose
++  // only permitted use is key derivation.  kemCt is the 1568-byte ciphertext
++  // the proxy decapsulates with its private key to arrive at the same secret.
++  PK11SymKey* sharedSecretRaw = nullptr;
++  SECItem* kemCtRaw = nullptr;
++  SECStatus kemRv = PK11_Encapsulate(
++      kemKey.get(), CKM_HKDF_DERIVE, PK11_ATTR_SESSION | PK11_ATTR_SENSITIVE,
++      CKF_DERIVE, &sharedSecretRaw, &kemCtRaw);
++  UniquePK11SymKey sharedSecret(sharedSecretRaw);
++  UniqueSECItem kemCt(kemCtRaw);
++
++  if (kemRv != SECSuccess || !sharedSecret || !kemCt ||
++      kemCt->len != MLKEM1024_CIPHERTEXT_BYTES) {
++    MOZ_LOG(sLog, mozilla::LogLevel::Error,
++            ("DenBrowserAttest: ML-KEM-1024 encapsulation failed."));
++    return NS_OK;
++  }
++
++  // ── 10. HKDF-SHA-384 (RFC 5869, no salt) → 256-bit AES key ───────────────
++  CK_HKDF_PARAMS hkdfParams = {
++      CK_TRUE,             // bExtract
++      CK_TRUE,             // bExpand
++      CKM_SHA384,          // prfHashMechanism
++      CKF_HKDF_SALT_NULL,  // ulSaltType: no salt
++      nullptr,             // pSalt
++      0,                   // ulSaltLen
++      CK_INVALID_HANDLE,   // hSaltKey
++      reinterpret_cast<CK_BYTE_PTR>(const_cast<char*>(kKdfInfo)),
++      sizeof(kKdfInfo) - 1,  // ulInfoLen, without the terminating NUL
++  };
++  SECItem hkdfParamItem = {siBuffer, reinterpret_cast<uint8_t*>(&hkdfParams),
++                           sizeof(hkdfParams)};
++
++  UniquePK11SymKey aesKey(PK11_Derive(sharedSecret.get(), CKM_HKDF_DERIVE,
++                                      &hkdfParamItem, CKM_AES_GCM, CKA_ENCRYPT,
++                                      kAesKeyBytes));
 +
 +  if (!aesKey) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
-+            ("DenBrowserAttest: ECDH/KDF failed."));
++            ("DenBrowserAttest: HKDF-SHA-384 key derivation failed."));
 +    return NS_OK;
 +  }
 +
@@ -630,7 +705,7 @@ index 000000000000..3901a65eb6b1
 +    return NS_OK;
 +  }
 +
-+  // ── 12. AES-128-GCM encrypt ──────────────────────────────────────────────
++  // ── 12. AES-256-GCM encrypt ──────────────────────────────────────────────
 +  CK_GCM_PARAMS gcmParams;
 +  gcmParams.pIv = iv;
 +  gcmParams.ulIvLen = sizeof(iv);
@@ -653,17 +728,16 @@ index 000000000000..3901a65eb6b1
 +
 +  if (rv != SECSuccess) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
-+            ("DenBrowserAttest: AES-128-GCM encrypt failed."));
++            ("DenBrowserAttest: AES-256-GCM encrypt failed."));
 +    return NS_OK;
 +  }
 +
-+  // ── 13. Assemble token: ephem_pub(65) || IV(12) || ct+tag ────────────────
-+  const SECItem& pubPt = ephemPub->u.ec.publicValue;  // 65 bytes for P-256
-+  uint32_t tokenLen = pubPt.len + sizeof(iv) + ctLen;
++  // ── 13. Assemble token: kem_ct(1568) || IV(12) || ct+tag ─────────────────
++  uint32_t tokenLen = kemCt->len + sizeof(iv) + ctLen;
 +  mozilla::UniquePtr<uint8_t[]> tokenBuf(new uint8_t[tokenLen]);
 +  uint8_t* p = tokenBuf.get();
-+  memcpy(p, pubPt.data, pubPt.len);
-+  p += pubPt.len;
++  memcpy(p, kemCt->data, kemCt->len);
++  p += kemCt->len;
 +  memcpy(p, iv, sizeof(iv));
 +  p += sizeof(iv);
 +  memcpy(p, ctBuf.get(), ctLen);
@@ -686,10 +760,10 @@ index 000000000000..3901a65eb6b1
 +}  // namespace denbrowser
 diff --git a/netwerk/base/DenBrowserAttest.h b/netwerk/base/DenBrowserAttest.h
 new file mode 100644
-index 000000000000..f27f77b7448f
+index 000000000000..8358a0e3bfa1
 --- /dev/null
 +++ b/netwerk/base/DenBrowserAttest.h
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,72 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -713,17 +787,18 @@ index 000000000000..f27f77b7448f
 + * attestation proxy.
 + *
 + * Called from nsHttpChannel::SetupChannelForTransaction().  The token is an
-+ * ECIES-encrypted payload that decrypts (using the matching private key held
++ * encrypted payload that decrypts (using the matching private key held
 + * by the attestation proxy) to a canonical plaintext that binds the request
 + * to its method, host, path, and body hash.  A captured token cannot be
 + * replayed against a different request because every field is in the
 + * authenticated plaintext, and the per-request nonce is rejected by the
 + * proxy's replay cache on the second use.
 + *
-+ * Protocol:  ECIES with EC P-256, ANSI X9.63 KDF (SHA-256), AES-128-GCM.
++ * Protocol (CNSA 2.0 primitives throughout):  ML-KEM-1024 encapsulation to
++ *   the proxy's public key, HKDF-SHA-384 over the shared secret, AES-256-GCM.
 + *
-+ * Canonical plaintext (v2):
-+ *   "denbrowser-attest:v2\n<nonce_b64>\n<ts>\n<host>\n<method>\n<path>\n<sha256_hex>"
++ * Canonical plaintext (v3):
++ *   "denbrowser-attest:v3\n<nonce_b64>\n<ts>\n<host>\n<method>\n<path>\n<sha384_hex>"
 + *
 + * Proxy selection:
 + *   A deployment may front several partner applications, each behind its own
@@ -735,7 +810,7 @@ index 000000000000..f27f77b7448f
 + *   end could verify them.
 + *
 + * Key model:
-+ *   - Each attestation proxy holds its own EC P-256 private key.
++ *   - Each attestation proxy holds its own ML-KEM-1024 private key.
 + *   - The DenBrowser build embeds only the matching SPKI public keys.
 + *   - A new keypair per browser release lets a proxy invalidate old builds.
 + *     A proxy accepts the current build's key and, when configured, the
@@ -782,7 +857,7 @@ index 56459dca696f..baf48c8f5d46 100644
      "ExecuteIfOnMainThreadEventTarget.cpp",
      "InterceptionInfo.cpp",
 diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
-index 9013292e7305..eed4a1b9225a 100644
+index 9013292e7305..fdbc2a2ad1c6 100644
 --- a/netwerk/protocol/http/nsHttpChannel.cpp
 +++ b/netwerk/protocol/http/nsHttpChannel.cpp
 @@ -5,6 +5,7 @@
@@ -797,7 +872,7 @@ index 9013292e7305..eed4a1b9225a 100644
      mCaps |= NS_HTTP_STICKY_CONNECTION;
    }
  
-+  // DenBrowser: attach per-request ECIES attestation headers (X-DenBrowser-Ts,
++  // DenBrowser: attach per-request attestation headers (X-DenBrowser-Ts,
 +  // X-DenBrowser-Nonce, X-DenBrowser-Token).  The token's plaintext binds the
 +  // request's method/host/path/body hash so a captured triple cannot be
 +  // replayed for a different request, and the proxy maintains a per-nonce
@@ -809,3 +884,15 @@ index 9013292e7305..eed4a1b9225a 100644
    return NS_OK;
  }
  
+diff --git a/security/nss.symbols b/security/nss.symbols
+index 2a3f044055c5..f592b16f511e 100644
+--- a/security/nss.symbols
++++ b/security/nss.symbols
+@@ -317,6 +317,7 @@ PK11_DigestBegin
+ PK11_DigestFinal
+ PK11_DigestOp
+ PK11_DoesMechanism
++PK11_Encapsulate
+ PK11_Encrypt
+ PK11_ExportDERPrivateKeyInfo
+ PK11_ExportEncryptedPrivKeyInfo
