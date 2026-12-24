@@ -652,6 +652,13 @@ the attestation token (about 2.4 KB) and the machine certificate header fit
 comfortably.  The HTTP/2 path is covered
 by `test/attestation/test_roundtrip.py`, which drives it with `curl`.
 
+**Upload speed.**  A connection can only have so much upload data in flight
+before it waits for a reply, so uploads slow down as latency grows.  Two limits
+are raised to 4 MB: the proxy's HTTP/2 window (`H2_WINDOW` in
+`proxy/src/main.rs`) and the browser's send buffer (`network.tcp.sendbuffer`).
+Change them together, because the smaller one sets the speed.  If the upstream
+stops reading, the proxy can hold up to 4 MB of memory per browser connection.
+
 **Pingora 0.9.0 behaviour.**  The proxy inherits a few defaults from Pingora
 0.9.0 that were reviewed and accepted as-is:
 

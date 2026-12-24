@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use clap::Parser;
 use pingora_core::listeners::tls::TlsSettings;
+use pingora_core::protocols::http::v2::server::{H2Options, default_h2_options};
 use pingora_core::protocols::Digest;
 use pingora_core::server::configuration::ServerConf;
 use pingora_core::server::Server;
@@ -56,6 +57,21 @@ use upstream_tls::UpstreamTls;
 /// TODO: Revisit this... inspection before streaming should be possible per: https://github.com/cloudflare/pingora/issues/67
 /// Likely to do with how we're holding back headers before streaming as well though.
 const BOUND_BODY_MAX: usize = 64 * 1024;
+
+/// How much upload data a browser may send over HTTP/2 before it waits for the
+/// proxy, both per upload and per connection.
+///
+/// The default of 64 KiB makes uploads slow on high-latency links.  The browser's
+/// send buffer (`network.tcp.sendbuffer` in config/mozilla.cfg) is set to match.
+const H2_WINDOW: u32 = 4 * 1024 * 1024;
+
+fn h2_options() -> H2Options {
+    let mut options = default_h2_options();
+    options
+        .initial_window_size(H2_WINDOW)
+        .initial_connection_window_size(H2_WINDOW);
+    options
+}
 
 /// Request header carrying the workstation's machine certificate, base64 DER.
 ///
@@ -868,6 +884,9 @@ fn main() {
     server.bootstrap();
 
     let mut svc = http_proxy_service(&server.configuration, proxy);
+    svc.app_logic_mut()
+        .expect("a new service has its app")
+        .h2_options = Some(h2_options());
 
     // TLS-only listener.  Browsers verify the SPKI of `tls_cert` matches
     // a pin baked into the build (the proxy table in DenBrowserAttest.cpp),
@@ -1050,6 +1069,8 @@ mod tests {
         request: Vec<u8>,
         read_pos: usize,
         written: Arc<Mutex<Vec<u8>>>,
+        /// Stay open once `request` is read, instead of reporting EOF.
+        hold_open: bool,
     }
 
     impl AsyncRead for MemSocket {
@@ -1063,6 +1084,8 @@ mod tests {
                 let start = self.read_pos;
                 buf.put_slice(&self.request[start..start + n]);
                 self.read_pos += n;
+            } else if self.hold_open {
+                return Poll::Pending;
             }
             // Exhausted: a clean EOF, as a client that has sent everything.
             Poll::Ready(Ok(()))
@@ -1100,6 +1123,7 @@ mod tests {
             request: request.as_bytes().to_vec(),
             read_pos: 0,
             written: written.clone(),
+            hold_open: false,
         };
         let stream = L4Stream::from(VirtualSocketStream::new(Box::new(socket)));
         let mut session = Session::new_h1(Box::new(stream));
@@ -1141,6 +1165,38 @@ mod tests {
             let decided = proxy.error_while_proxy(&peer, &mut session, error, &mut ctx, true);
             assert_eq!(decided.retry(), retried, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn h2_connections_open_with_the_larger_window() {
+        // The client preface and an empty SETTINGS frame.
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let socket = MemSocket {
+            request: b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0".to_vec(),
+            read_pos: 0,
+            written: written.clone(),
+            hold_open: true,
+        };
+        let stream = L4Stream::from(VirtualSocketStream::new(Box::new(socket)));
+        let mut conn = pingora_core::protocols::http::v2::server::handshake(
+            Box::new(stream),
+            Some(h2_options()),
+        )
+        .await
+        .unwrap();
+        let waiting = tokio::time::timeout(Duration::from_millis(100), conn.accept()).await;
+        assert!(waiting.is_err(), "no request was sent");
+
+        let sent = written.lock().unwrap().clone();
+        let has = |bytes: &[u8]| sent.windows(bytes.len()).any(|w| w == bytes);
+        // SETTINGS_INITIAL_WINDOW_SIZE, then WINDOW_UPDATE on stream 0 for the
+        // part above the protocol's 65,535-byte starting window.
+        let mut setting = vec![0, 4];
+        setting.extend(H2_WINDOW.to_be_bytes());
+        let mut update = vec![0, 0, 4, 8, 0, 0, 0, 0, 0];
+        update.extend((H2_WINDOW - 65_535).to_be_bytes());
+        assert!(has(&setting), "stream window: {sent:02x?}");
+        assert!(has(&update), "connection window: {sent:02x?}");
     }
 
     #[test]
