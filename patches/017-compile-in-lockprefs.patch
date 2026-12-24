@@ -37,7 +37,7 @@ index 5936f8a8d9bd..53728f2a32ee 100644
  ; Remote Settings JSON dumps
  @RESPATH@/browser/defaults/settings
 diff --git a/modules/libpref/Preferences.cpp b/modules/libpref/Preferences.cpp
-index b6200c23171f..a657d67424d0 100644
+index b6200c23171f..86d7f43e7fc0 100644
 --- a/modules/libpref/Preferences.cpp
 +++ b/modules/libpref/Preferences.cpp
 @@ -3924,6 +3924,557 @@ void Preferences::SetupTelemetryPref() {
@@ -233,7 +233,7 @@ index b6200c23171f..a657d67424d0 100644
 +  Preferences::SetCString("browser.region.network.url", "",
 +                          PrefValueKind::Default);
 +  Preferences::Lock("browser.region.network.url");
-+  Preferences::SetInt("network.tcp.sendbuffer", 4194304,
++  Preferences::SetInt("network.tcp.sendbuffer", 0,
 +                      PrefValueKind::Default);
 +  Preferences::Lock("network.tcp.sendbuffer");
 +  Preferences::SetBool("browser.ipProtection.enabled", false,

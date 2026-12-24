@@ -62,7 +62,7 @@ const BOUND_BODY_MAX: usize = 64 * 1024;
 /// proxy, both per upload and per connection.
 ///
 /// The default of 64 KiB makes uploads slow on high-latency links.  The browser's
-/// send buffer (`network.tcp.sendbuffer` in config/mozilla.cfg) is set to match.
+/// own limit is `network.tcp.sendbuffer` in config/mozilla.cfg.
 const H2_WINDOW: u32 = 4 * 1024 * 1024;
 
 fn h2_options() -> H2Options {
