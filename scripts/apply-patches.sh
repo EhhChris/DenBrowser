@@ -162,7 +162,7 @@ echo "[apply-patches] Applied: $APPLIED  Skipped: $SKIPPED  Failed: $FAILED"
 # DenBrowser art), otherwise from Firefox nightly branding as a placeholder. As
 # more assets are authored in-repo they automatically override the nightly copy;
 # the nightly fallback shrinks toward zero. Every listed asset except the three
-# stubinstaller/ files now has a DenBrowser copy in the repo.
+# stubinstaller/ files and macOS Assets.car now has a DenBrowser copy in the repo.
 DENBROWSER_BRANDING="$FIREFOX_SRC/browser/branding/denbrowser"
 NIGHTLY_BRANDING="$FIREFOX_SRC/browser/branding/nightly"
 REPO_BRANDING="$ROOT_DIR/branding/denbrowser"
@@ -177,7 +177,7 @@ if [[ -d "$REPO_BRANDING" || -d "$NIGHTLY_BRANDING" ]]; then
         newwindow.ico newtab.ico pbmode.ico \
         background.png \
         default22.png default24.png \
-        disk.icns document.icns dsstore firefox.icns \
+        Assets.car disk.icns document.icns dsstore firefox.icns \
         content/about-logo.png content/about-logo@2x.png \
         content/about-logo-private.png content/about-logo-private@2x.png \
         content/about.png \
