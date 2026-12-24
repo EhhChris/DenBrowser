@@ -67,6 +67,8 @@ const BOUND_BODY_MAX: usize = 64 * 1024;
 /// to the operating system.
 const H2_WINDOW: u32 = 8 * 1024 * 1024;
 
+const UPSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn h2_options() -> H2Options {
     let mut options = default_h2_options();
     options
@@ -189,10 +191,11 @@ impl ProxyHttp for DenBrowserProxy {
     /// The single upstream, over TLS.  Under `cnsa2` and `cnsa1` it speaks
     /// HTTP/1.1; under `legacy`, HTTP/2 if the upstream has it.
     ///
-    /// Beyond the protocol preference and what `UpstreamTls::apply` installs
-    /// (the upstream trust settings, the key-establishment groups of the TLS
-    /// profile and, when configured, this proxy's client certificate),
-    /// `PeerOptions` are left at pingora's defaults.  Two of those
+    /// Beyond the protocol preference, `idle_timeout`, `write_timeout`, and what
+    /// `UpstreamTls::apply` installs (the upstream trust settings, the
+    /// key-establishment groups of the TLS profile and, when configured, this
+    /// proxy's client certificate), `PeerOptions` are left at pingora's
+    /// defaults.  Two of those
     /// defaults changed in pingora 0.9.0 and were accepted deliberately:
     ///
     /// * `http_upstream_request_policy` strips hop-by-hop headers (`Connection`,
@@ -251,6 +254,7 @@ impl ProxyHttp for DenBrowserProxy {
             peer.options.set_http_version(1, 1);
         }
         peer.options.idle_timeout = Some(Duration::from_secs(60));
+        peer.options.write_timeout = Some(UPSTREAM_WRITE_TIMEOUT);
         self.upstream_tls.apply(&mut peer);
         Ok(Box::new(peer))
     }
@@ -1210,6 +1214,16 @@ mod tests {
         update.extend((H2_WINDOW - 65_535).to_be_bytes());
         assert!(has(&setting), "stream window: {sent:02x?}");
         assert!(has(&update), "connection window: {sent:02x?}");
+    }
+
+    #[tokio::test]
+    async fn upstream_peer_sets_write_timeout() {
+        let mut proxy = test_proxy();
+        proxy.upstream_host = "127.0.0.1".to_owned();
+        let (mut session, _) = h1_session("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+        let mut ctx = RequestAudit::new(false);
+        let peer = proxy.upstream_peer(&mut session, &mut ctx).await.unwrap();
+        assert_eq!(peer.options.write_timeout, Some(UPSTREAM_WRITE_TIMEOUT));
     }
 
     #[test]

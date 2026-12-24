@@ -666,8 +666,10 @@ of three limits sets the speed:
 **Memory for stalled uploads.**  If the upstream stops reading, the proxy can
 hold about 8 MB of unread upload per browser connection.  With an HTTP/1.1
 upstream it keeps that memory until the upstream reads or closes, even if the
-user cancels the upload or the browser has gone.  The proxy sets no upstream
-timeout.
+user cancels the upload or the browser has gone.  The proxy sets a 120-second
+per-write upstream timeout (`UPSTREAM_WRITE_TIMEOUT` in `proxy/src/main.rs`)
+with no read timeout; in Pingora 0.9.1 a write timeout stops further writes
+but still waits for the upstream to respond or close.
 
 **Pingora 0.9.0 behaviour.**  The proxy inherits a few defaults from Pingora
 0.9.0 that were reviewed and accepted as-is:
