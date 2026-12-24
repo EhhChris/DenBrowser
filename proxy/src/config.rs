@@ -115,7 +115,17 @@ pub struct ProxyConfig {
     /// which has none for P-256 or P-521 keys.
     #[serde(default)]
     pub tls_signature_algorithms: String,
+
+    /// Threads that handle requests.
+    pub threads: usize,
+
+    /// Separate threads for the listener's TLS handshakes, so that many new
+    /// connections don't slow down open ones.
+    pub handshake_threads: usize,
 }
+
+/// The most threads `[proxy].threads` or `[proxy].handshake_threads` can ask for.
+const MAX_THREADS: usize = 256;
 
 /// `[proxy].upstream_tls_profile`: what the upstream connection has to negotiate
 /// before a request is sent over it.  `upstream_tls` applies it.
@@ -157,6 +167,8 @@ impl Default for ProxyConfig {
             tls_key_passphrase: Secret::default(),
             tls_key_passphrase_file: String::new(),
             tls_signature_algorithms: String::new(),
+            threads: 1,
+            handshake_threads: 1,
         }
     }
 }
@@ -190,6 +202,14 @@ impl ProxyConfig {
             }
         }
         self.upstream_tls_profile()?;
+        for (name, value) in [
+            ("threads", self.threads),
+            ("handshake_threads", self.handshake_threads),
+        ] {
+            if !(1..=MAX_THREADS).contains(&value) {
+                anyhow::bail!("[proxy].{name} must be from 1 to {MAX_THREADS} (got {value})");
+            }
+        }
         // Two sources for one secret would leave the reader guessing which one
         // is in force, so naming both is an error rather than a precedence rule.
         if !self.tls_key_passphrase.is_empty() && !self.tls_key_passphrase_file.is_empty() {
@@ -695,6 +715,7 @@ mod tests {
         // Optional: a plaintext key needs no passphrase.
         assert!(c.proxy.tls_key_passphrase.is_empty());
         assert!(c.proxy.tls_key_passphrase_file.is_empty());
+        assert_eq!((c.proxy.threads, c.proxy.handshake_threads), (1, 1));
         assert!(!c.rate_limiting.enabled);
         assert_eq!(c.rate_limiting.max_requests, 0);
         assert!(c.rate_limiting.rules.is_empty());
@@ -798,6 +819,33 @@ mod tests {
             c.proxy.tls_signature_algorithms,
             "rsa_pss_rsae_sha384:ecdsa_secp256r1_sha256"
         );
+    }
+
+    #[test]
+    fn thread_counts_are_parsed_and_limited() {
+        let parse = |settings: &str| {
+            let toml = format!(
+                "[proxy]\nlisten = \"a:1\"\nupstream = \"b:2\"\ntls_cert = \"c\"\n\
+                 tls_key = \"k\"\n{settings}"
+            );
+            toml::from_str::<Config>(&toml).unwrap().proxy
+        };
+        let p = parse("threads = 4\n");
+        p.validate().unwrap();
+        assert_eq!((p.threads, p.handshake_threads), (4, 1));
+        let p = parse("handshake_threads = 256\n");
+        p.validate().unwrap();
+        assert_eq!((p.threads, p.handshake_threads), (1, 256));
+
+        for name in ["threads", "handshake_threads"] {
+            for value in [0, 257] {
+                let error = parse(&format!("{name} = {value}\n"))
+                    .validate()
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(&format!("[proxy].{name} must be")), "{error}");
+            }
+        }
     }
 
     #[test]

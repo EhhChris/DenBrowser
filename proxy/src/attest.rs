@@ -1359,6 +1359,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_one_of_many_parallel_copies_is_accepted() {
+        const COPIES: usize = 8;
+        let (v, pk) = fresh_verifier();
+        for _ in 0..20 {
+            let (ts, nonce) = (now_ts(), fresh_nonce_b64());
+            let token = make_token(&pk, &nonce, &ts, "example.com", "GET", "/", b"");
+            let inputs = AttestInputs {
+                ts: &ts,
+                nonce_b64: &nonce,
+                token_b64: &token,
+                host: "example.com",
+                method: "GET",
+                path: "/",
+            };
+            // Every copy passes phase 1 before any of them commits.
+            let ready = std::sync::Barrier::new(COPIES);
+            let accepted = std::thread::scope(|s| {
+                let copies: Vec<_> = (0..COPIES)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let p1 = v.verify_headers(&inputs, None);
+                            ready.wait();
+                            v.verify_body_and_commit(&p1.unwrap(), &body_hash(b""))
+                        })
+                    })
+                    .collect();
+                copies
+                    .into_iter()
+                    .map(|copy| copy.join().unwrap())
+                    .filter(Result::is_ok)
+                    .count()
+            });
+            assert_eq!(accepted, 1);
+        }
+    }
+
+    #[test]
     fn a_rejected_replay_leaves_the_cache_unchanged() {
         // The set and the expiry queue must stay in step: a replay that loses
         // the race must not push a second expiry entry for the same nonce, nor

@@ -412,6 +412,25 @@ The list is about signatures made during the handshake, not the CA's signature o
 a certificate. A few clients, such as Java and Windows Schannel, apply it to both
 and won't send a certificate whose CA signature isn't on the list.
 
+**Threads.** `threads` sets how many threads handle requests, and
+`handshake_threads` sets how many handle TLS handshakes. Each can be from 1 to 256
+and defaults to 1. They are separate so that a burst of new connections doesn't
+slow down people who are already connected.
+
+```toml
+[proxy]
+threads = 1
+handshake_threads = 3
+```
+
+Handshakes use the most CPU, so raise `handshake_threads` first, up to the number
+of CPU cores. Handshakes are also faster with an ECDSA P-384 certificate than with
+the default RSA-4096 one.
+
+To handle more traffic, add threads instead of running several copies of a proxy.
+Each copy keeps its own record of used tokens and its own rate-limit counts, so a
+token used on one copy could be used again on another for up to a minute.
+
 **Upstream TLS profile** (`upstream_tls_profile`) sets what the connection to the
 upstream has to negotiate:
 

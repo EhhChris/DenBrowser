@@ -6,6 +6,7 @@ use bytes::Bytes;
 use clap::Parser;
 use pingora_core::listeners::tls::TlsSettings;
 use pingora_core::protocols::Digest;
+use pingora_core::server::configuration::ServerConf;
 use pingora_core::server::Server;
 use pingora_core::tls::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 use pingora_core::upstreams::peer::HttpPeer;
@@ -855,10 +856,15 @@ fn main() {
     )
     .unwrap_or_else(|e| fatal(e));
 
-    // `None` leaves pingora's `daemon` flag false.  Keep it that way: the log
+    // The default leaves pingora's `daemon` flag false.  Keep it that way: the log
     // appender's writer thread would not survive a fork (see `logging`).
-    let mut server =
-        Server::new(None).unwrap_or_else(|e| fatal(format!("pingora init failed: {e}")));
+    let mut server = Server::new_with_opt_and_conf(
+        None,
+        ServerConf {
+            threads: config.proxy.threads,
+            ..ServerConf::default()
+        },
+    );
     server.bootstrap();
 
     let mut svc = http_proxy_service(&server.configuration, proxy);
@@ -939,11 +945,17 @@ fn main() {
     tls.set_session_id_context(b"denbrowser-proxy")
         .unwrap_or_else(|e| fatal(format!("TLS session-ID context setup failed: {e}")));
     tls.enable_h2();
+    // One pool holding all the handshake threads.
+    tls.set_offload_threadpool(1, config.proxy.handshake_threads);
     svc.add_tls_with_settings(&config.proxy.listen, None, tls);
 
     info!(
         "listening TLS on {} → {}",
         config.proxy.listen, config.proxy.upstream
+    );
+    info!(
+        "request threads: {}, TLS handshake threads: {}",
+        config.proxy.threads, config.proxy.handshake_threads
     );
     server.add_service(svc);
     if let Some(ep) = health {

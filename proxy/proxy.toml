@@ -22,6 +22,10 @@ tls_key = "../build/proxy-tls.key"
 # Optional: handshake signature algorithms, for certificates with P-256 or P-521
 # keys. See proxy.example.toml.
 # tls_signature_algorithms = ""
+# Optional: number of threads for requests and for TLS handshakes. See
+# proxy.example.toml.
+# threads = 1
+# handshake_threads = 1
 
 # ---------------------------------------------------------------------------
 

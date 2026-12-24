@@ -173,6 +173,12 @@ tls_key = "../build/proxy-tls.key"
 # certificate to this list (RFC 8446, section 4.2.3).
 # tls_signature_algorithms = ""
 
+# OPTIONAL. Number of threads for requests and for TLS handshakes, from 1 to 256.
+# Handshakes use the most CPU, so raise handshake_threads first, up to the number
+# of CPU cores. Default: 1 each.
+# threads = 1
+# handshake_threads = 1
+
 # ---------------------------------------------------------------------------
 
 [health]
