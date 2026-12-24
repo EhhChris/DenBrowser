@@ -268,7 +268,7 @@
         },
         {
           "const": "token_malformed",
-          "description": "X-DenBrowser-Token is not base64, is too short, or does not carry a valid EC point. HTTP 403.",
+          "description": "X-DenBrowser-Token is not base64 or is too short. HTTP 403.",
           "x-stage": "attestation_token",
           "x-risk": "high"
         },
@@ -310,7 +310,7 @@
         },
         {
           "const": "upstream_error",
-          "description": "The request was forwarded (or bypassed) but the upstream could not be reached or failed mid-exchange; the message names pingora's error type. Usually HTTP 502.",
+          "description": "The request was forwarded (or bypassed) but the upstream could not be reached or failed mid-exchange; the message names pingora's error type. UpstreamTlsProfile is the proxy's own: the upstream's TLS connection fell outside [proxy].upstream_tls_profile and no part of the request was sent. Usually HTTP 502.",
           "x-stage": "upstream",
           "x-risk": "medium"
         },
@@ -457,7 +457,7 @@
       "enum": ["verified", "failed", "bypassed", "incomplete", "not_evaluated"]
     },
     "bodyBinding": {
-      "description": "bound: the token commits to the body's SHA-256, which was verified before forwarding. unbound: a large upload streamed through without a body hash — origin, nonce, timestamp, and request binding still verified, body integrity not.",
+      "description": "bound: the token commits to the body's SHA-384, which was verified before forwarding. unbound: a large upload streamed through without a body hash — origin, nonce, timestamp, and request binding still verified, body integrity not.",
       "enum": ["bound", "unbound"]
     },
     "attestationKey": {

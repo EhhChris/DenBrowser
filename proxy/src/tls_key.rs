@@ -21,6 +21,7 @@
 
 use pingora_core::tls::pkey::{PKey, Private};
 use tracing::warn;
+use zeroize::Zeroizing;
 
 use crate::config::ProxyConfig;
 
@@ -33,19 +34,23 @@ use crate::config::ProxyConfig;
 /// because it usually means the key is not protected at rest the way the
 /// operator believes.
 pub fn load(cfg: &ProxyConfig) -> anyhow::Result<PKey<Private>> {
-    let pem = std::fs::read(&cfg.tls_key)
-        .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_key {}: {e}", cfg.tls_key))?;
+    let pem = Zeroizing::new(
+        std::fs::read(&cfg.tls_key)
+            .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_key {}: {e}", cfg.tls_key))?,
+    );
     let passphrase = passphrase(cfg)?;
 
     // Set by the callback, which OpenSSL calls only for an encrypted key — and
     // at most once, because it caches the answer across the decoders it tries.
     let mut encrypted = false;
+    let mut too_long = false;
     let parsed = PKey::private_key_from_pem_callback(&pem, |buf| {
         encrypted = true;
-        let pass = passphrase.as_deref().unwrap_or_default();
+        let pass = passphrase.as_ref().map(|p| p.as_slice()).unwrap_or(&[]);
         // OpenSSL offers about 1 KiB.  A longer passphrase could only be
-        // truncated into a wrong one, so supply none and let decryption fail.
+        // truncated into a wrong one, so refuse it.
         let Some(dest) = buf.get_mut(..pass.len()) else {
+            too_long = true;
             return Ok(0);
         };
         dest.copy_from_slice(pass);
@@ -60,14 +65,18 @@ pub fn load(cfg: &ProxyConfig) -> anyhow::Result<PKey<Private>> {
             );
             Ok(key)
         }
-        (Ok(key), _) => Ok(key),
-        // OpenSSL asked for a passphrase there was none to give: name the
-        // settings, rather than surfacing a bare "bad decrypt".
-        (Err(_), true) if passphrase.is_none() => anyhow::bail!(
+        // OpenSSL takes a 0 from the callback as an empty passphrase, and that
+        // opens a key encrypted with one, so check even when parsing succeeded.
+        (_, true) if passphrase.is_none() => anyhow::bail!(
             "[proxy].tls_key {} is encrypted but no passphrase is configured — set \
              [proxy].tls_key_passphrase_file (or [proxy].tls_key_passphrase)",
             cfg.tls_key
         ),
+        (_, true) if too_long => anyhow::bail!(
+            "the passphrase for [proxy].tls_key {} exceeds OpenSSL's buffer limit",
+            cfg.tls_key
+        ),
+        (Ok(key), _) => Ok(key),
         (Err(e), true) => anyhow::bail!(
             "cannot decrypt [proxy].tls_key {} with the configured passphrase: {e}",
             cfg.tls_key
@@ -79,16 +88,20 @@ pub fn load(cfg: &ProxyConfig) -> anyhow::Result<PKey<Private>> {
 /// The passphrase configured for `tls_key`, if any: `tls_key_passphrase` as
 /// written, or the first line of `tls_key_passphrase_file`.  That at most one
 /// is set is checked by [`ProxyConfig::validate`].
-fn passphrase(cfg: &ProxyConfig) -> anyhow::Result<Option<Vec<u8>>> {
+fn passphrase(cfg: &ProxyConfig) -> anyhow::Result<Option<Zeroizing<Vec<u8>>>> {
     if !cfg.tls_key_passphrase.is_empty() {
-        return Ok(Some(cfg.tls_key_passphrase.expose().as_bytes().to_vec()));
+        return Ok(Some(Zeroizing::new(
+            cfg.tls_key_passphrase.expose().as_bytes().to_vec(),
+        )));
     }
     let path = &cfg.tls_key_passphrase_file;
     if path.is_empty() {
         return Ok(None);
     }
-    let contents = std::fs::read(path)
-        .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_key_passphrase_file {path}: {e}"))?;
+    let contents = Zeroizing::new(
+        std::fs::read(path)
+            .map_err(|e| anyhow::anyhow!("cannot read [proxy].tls_key_passphrase_file {path}: {e}"))?,
+    );
     // First line only, without its line ending — how OpenSSL's own
     // `-passin file:` reads it, so a file that unlocks the key there unlocks it
     // here, and the newline `echo` appends is not taken as part of it.  A
@@ -100,23 +113,20 @@ fn passphrase(cfg: &ProxyConfig) -> anyhow::Result<Option<Vec<u8>>> {
             "[proxy].tls_key_passphrase_file {path} is empty — its first line must be the passphrase"
         );
     }
-    Ok(Some(line.to_vec()))
+    Ok(Some(Zeroizing::new(line.to_vec())))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::nid::Nid;
-    use openssl::rsa::Rsa;
     use openssl::symm::Cipher;
 
     const PASSPHRASE: &str = "correct horse battery staple";
 
-    fn p256_key() -> PKey<Private> {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    /// An RSA-4096 key, the kind `scripts/gen-proxy-tls.sh` generates.
+    fn rsa_key() -> PKey<Private> {
+        crate::test_support::any_key()
     }
 
     /// PKCS#8 `ENCRYPTED PRIVATE KEY`, as `openssl pkey -aes256` writes it.
@@ -125,11 +135,12 @@ mod tests {
             .unwrap()
     }
 
-    /// Legacy `Proc-Type: 4,ENCRYPTED` PEM, as `openssl ec -aes128` writes it.
+    /// Legacy `Proc-Type: 4,ENCRYPTED` PEM, as `openssl rsa -aes256
+    /// -traditional` writes it and OpenSSL 1.x's `openssl rsa -aes256` did.
     fn traditional_encrypted(key: &PKey<Private>) -> Vec<u8> {
-        key.ec_key()
+        key.rsa()
             .unwrap()
-            .private_key_to_pem_passphrase(Cipher::aes_128_cbc(), PASSPHRASE.as_bytes())
+            .private_key_to_pem_passphrase(Cipher::aes_256_cbc(), PASSPHRASE.as_bytes())
             .unwrap()
     }
 
@@ -150,7 +161,7 @@ mod tests {
     #[test]
     fn loads_a_plaintext_key_without_a_passphrase() {
         let dir = tempfile::tempdir().unwrap();
-        let key = p256_key();
+        let key = rsa_key();
         let path = write(&dir, "tls.key", &key.private_key_to_pem_pkcs8().unwrap());
         assert!(load(&cfg(path)).unwrap().public_eq(&key));
     }
@@ -158,7 +169,7 @@ mod tests {
     #[test]
     fn decrypts_a_pkcs8_key_with_the_inline_passphrase() {
         let dir = tempfile::tempdir().unwrap();
-        let key = p256_key();
+        let key = rsa_key();
         let pem = pkcs8_encrypted(&key);
         assert!(pem.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----"));
         let c = ProxyConfig {
@@ -170,15 +181,10 @@ mod tests {
 
     #[test]
     fn decrypts_a_traditional_rsa_key_with_the_passphrase_file() {
-        // The proxy's own tooling generates RSA keys (scripts/gen-proxy-tls.sh),
-        // and this is the form OpenSSL 1.x's `openssl rsa -aes256` produced.
         let dir = tempfile::tempdir().unwrap();
-        let rsa = Rsa::generate(2048).unwrap();
-        let pem = rsa
-            .private_key_to_pem_passphrase(Cipher::aes_128_cbc(), PASSPHRASE.as_bytes())
-            .unwrap();
+        let key = rsa_key();
+        let pem = traditional_encrypted(&key);
         assert!(String::from_utf8_lossy(&pem).contains("Proc-Type: 4,ENCRYPTED"));
-        let key = PKey::from_rsa(rsa).unwrap();
         // As `echo "$PASSPHRASE" > file` writes it: the newline is not part of it.
         let pass = write(&dir, "tls.pass", format!("{PASSPHRASE}\n").as_bytes());
         let c = ProxyConfig {
@@ -192,7 +198,7 @@ mod tests {
     fn passphrase_file_uses_only_its_first_line() {
         // A CRLF line ending and any later lines are both ignored.
         let dir = tempfile::tempdir().unwrap();
-        let key = p256_key();
+        let key = rsa_key();
         let pass = write(
             &dir,
             "tls.pass",
@@ -210,7 +216,7 @@ mod tests {
         // Must fail with an error naming the settings — never fall through to
         // OpenSSL's interactive prompt, which would block a foreground run.
         let dir = tempfile::tempdir().unwrap();
-        let key = p256_key();
+        let key = rsa_key();
         for pem in [pkcs8_encrypted(&key), traditional_encrypted(&key)] {
             let error = load(&cfg(write(&dir, "tls.key", &pem)))
                 .unwrap_err()
@@ -229,7 +235,7 @@ mod tests {
     #[test]
     fn a_wrong_passphrase_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
-        let key = p256_key();
+        let key = rsa_key();
         for pem in [pkcs8_encrypted(&key), traditional_encrypted(&key)] {
             let c = ProxyConfig {
                 tls_key_passphrase: "Tr0ub4dor&3".into(),
@@ -247,7 +253,7 @@ mod tests {
     fn a_passphrase_for_a_plaintext_key_is_accepted() {
         // Unused, and logged as such, but not fatal.
         let dir = tempfile::tempdir().unwrap();
-        let key = p256_key();
+        let key = rsa_key();
         let c = ProxyConfig {
             tls_key_passphrase: PASSPHRASE.into(),
             ..cfg(write(
@@ -262,7 +268,7 @@ mod tests {
     #[test]
     fn rejects_an_empty_passphrase_file() {
         let dir = tempfile::tempdir().unwrap();
-        let path = write(&dir, "tls.key", &pkcs8_encrypted(&p256_key()));
+        let path = write(&dir, "tls.key", &pkcs8_encrypted(&rsa_key()));
         for contents in ["", "\n", "\r\n", "\npassphrase on the second line\n"] {
             let c = ProxyConfig {
                 tls_key_passphrase_file: write(&dir, "tls.pass", contents.as_bytes()),
@@ -278,7 +284,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = ProxyConfig {
             tls_key_passphrase_file: "/nonexistent/tls.pass".into(),
-            ..cfg(write(&dir, "tls.key", &pkcs8_encrypted(&p256_key())))
+            ..cfg(write(&dir, "tls.key", &pkcs8_encrypted(&rsa_key())))
         };
         let error = load(&c).unwrap_err().to_string();
         assert!(
@@ -307,5 +313,36 @@ mod tests {
             error.contains("cannot parse [proxy].tls_key"),
             "got: {error}"
         );
+    }
+
+    #[test]
+    fn rejects_an_empty_passphrase_encrypted_key_without_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rsa_key();
+        let pem = key
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"")
+            .unwrap();
+        let error = load(&cfg(write(&dir, "tls.key", &pem)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("is encrypted but no passphrase is configured"),
+            "got: {error}"
+        );
+    }
+
+    #[test]
+    fn rejects_a_passphrase_longer_than_openssl_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = rsa_key();
+        let pem = key
+            .private_key_to_pem_pkcs8_passphrase(Cipher::aes_256_cbc(), b"")
+            .unwrap();
+        let c = ProxyConfig {
+            tls_key_passphrase: "x".repeat(2048).as_str().into(),
+            ..cfg(write(&dir, "tls.key", &pem))
+        };
+        let error = load(&c).unwrap_err().to_string();
+        assert!(error.contains("exceeds OpenSSL's buffer limit"), "got: {error}");
     }
 }

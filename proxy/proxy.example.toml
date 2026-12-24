@@ -93,9 +93,39 @@ upstream = "localhost:8443"
 # Default: false (no client certificate is offered).
 # upstream_present_tls_cert = true
 
-# REQUIRED. TLS identity presented to the browser. The browser pins the
-# certificate's SPKI, so rotating it requires rebuilding DenBrowser with the
-# new certificate or pin in config/site-config.json.
+# OPTIONAL. What the TLS connection to the upstream has to negotiate:
+#
+#   "cnsa2"   (default) TLS 1.3 with TLS_AES_256_GCM_SHA384, and the
+#             SecP384r1MLKEM1024 or MLKEM1024 group. OpenSSL has these groups
+#             from 3.5, but an upstream has to be configured to offer them.
+#   "cnsa1"   Also allows ECDH on P-384, and TLS 1.2 with
+#             ECDHE-ECDSA-AES256-GCM-SHA384 or ECDHE-RSA-AES256-GCM-SHA384.
+#   "legacy"  Whatever Pingora negotiates by default. Nothing is checked.
+#
+# The proxy checks this before it sends any of the request. If the upstream
+# falls short, the browser gets a 502 and the audit record says
+# UpstreamTlsProfile. "cnsa1" and "legacy" log a warning at every start.
+# --insecure-upstream does not turn this off.
+#
+# Under "cnsa2" and "cnsa1" the proxy uses HTTP/1.1 to the upstream, because
+# Pingora 0.9.1 would reuse a rejected HTTP/2 connection.
+#
+# The version and cipher suite can only be checked after the handshake. With
+# upstream_present_tls_cert on, an upstream that picks a TLS 1.2 cipher suite
+# outside the profile sees the proxy's client certificate, unencrypted, before
+# the proxy hangs up.
+#
+# No profile covers the algorithm the upstream signs with. Pingora asks for
+# SHA-256 first, so to require SHA-384, set it on the upstream. For nginx:
+#   ssl_conf_command SignatureAlgorithms rsa_pss_rsae_sha384:ecdsa_secp384r1_sha384;
+# upstream_tls_profile = "cnsa2"
+
+# REQUIRED. The certificate and key presented to the browser. The browser pins the
+# certificate's public key, so changing the key means rebuilding DenBrowser.
+#
+# The listener accepts only TLS 1.3 with TLS_AES_256_GCM_SHA384 and the
+# SecP384r1MLKEM1024 or MLKEM1024 group. Other clients have to ask for one, as in
+# `curl --tlsv1.3 --curves SecP384r1MLKEM1024 ...`.
 tls_cert = "../build/proxy-tls.crt"
 tls_key = "../build/proxy-tls.key"
 
@@ -123,6 +153,31 @@ tls_key = "../build/proxy-tls.key"
 # settings, instead of waiting on OpenSSL's terminal passphrase prompt.
 # tls_key_passphrase_file = "/run/secrets/proxy_tls_key_passphrase"
 # tls_key_passphrase = "..."
+
+# OPTIONAL. Signature algorithms allowed in the listener's handshakes, for the
+# proxy's own key and for [mtls] client certificates. An OpenSSL list, separated
+# by colons, that replaces the default:
+#   mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384
+#
+# RSA and ECDSA P-384 keys work with the default. For ECDSA P-256 or P-521, add the
+# algorithm to the list. With P-256 added:
+#   tls_signature_algorithms = "mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:ecdsa_secp256r1_sha256"
+#
+# Startup aborts if OpenSSL doesn't know a name, or if tls_key can't sign with
+# anything on the list (not checked when a name uses OpenSSL's older "+" form). It
+# also aborts if tls_key is an ML-DSA, Ed25519, Ed448 or RSA-PSS-only key, because
+# DenBrowser can't verify those. [mtls] clients other than DenBrowser can use them
+# if the list allows it.
+#
+# Java and Windows Schannel clients also hold the CA's signature on their
+# certificate to this list (RFC 8446, section 4.2.3).
+# tls_signature_algorithms = ""
+
+# OPTIONAL. Number of threads for requests and for TLS handshakes, from 1 to 256.
+# Handshakes use the most CPU, so raise handshake_threads first, up to the number
+# of CPU cores. Default: 1 each.
+# threads = 1
+# handshake_threads = 1
 
 # ---------------------------------------------------------------------------
 
@@ -162,15 +217,10 @@ path = "/healthz"
 # ---------------------------------------------------------------------------
 
 [attestation]
-# REQUIRED.  Path to this proxy's EC P-256 attestation private key (SEC1 PEM) —
-# the private half of the public key baked into the browser build for this
-# proxy.  It is what decrypts per-request ECIES tokens, so the proxy exits at
-# startup if this is unset, unreadable, or not a parseable EC key, rather than
-# coming up and rejecting every attested request.
-#
-# Generate with:  scripts/gen-attest-key.sh --name <proxy>
-# and reference the matching <proxy>-public.der from the browser build's
-# config/site-config.json "proxies" entry.
+# REQUIRED. This proxy's ML-KEM-1024 private key, as unencrypted PKCS#8 PEM. Its
+# public half is built into the browser. scripts/gen-attest-key.sh --name <proxy>
+# makes both. Startup aborts if the file is missing, unreadable, encrypted or
+# another kind of key.
 #
 # Relative paths resolve against the proxy's working directory (the default
 # below assumes running from proxy/ against a dev key in build/).  A deployment
@@ -204,7 +254,9 @@ max_requests = 100
 # universal cap above.  `pattern` is a glob matched against "{host}{path}"; `*`
 # matches any run of characters (including `/`), so `.../secrets/*` covers
 # everything nested under that prefix.  Rules are evaluated top-to-bottom and the
-# first match wins.
+# first match wins.  Paths are case-sensitive.  The host is lowercased and loses any
+# trailing dot before matching, so write hostnames that way ("*.Example.com/*" does
+# not match "app.example.com/").
 
 # Tight limit on a sensitive area: 5 requests / minute / IP.
 [[rate_limiting.rules]]

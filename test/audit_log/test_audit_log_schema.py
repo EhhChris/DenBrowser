@@ -56,16 +56,16 @@ class AuditLogSchemaTest(unittest.TestCase):
                 self.assertEqual(errors, [])
 
     def test_every_reason_has_an_example_with_its_stage_and_risk(self):
-        seen = {}
-        for record in self.audit:
+        seen = set()
+        for n, record in enumerate(self.audit, 1):
             reason = record["event"]["reason"]
             if reason is not None:
-                seen[reason] = record
+                seen.add(reason)
+                with self.subTest(line=n, reason=reason):
+                    self.assertIn(reason, self.reasons)
+                    self.assertEqual(record["event"]["stage"], self.reasons[reason]["x-stage"])
+                    self.assertEqual(record["event"]["risk"], self.reasons[reason]["x-risk"])
         self.assertEqual(sorted(seen), sorted(self.reasons))
-        for code, record in seen.items():
-            with self.subTest(reason=code):
-                self.assertEqual(record["event"]["stage"], self.reasons[code]["x-stage"])
-                self.assertEqual(record["event"]["risk"], self.reasons[code]["x-risk"])
 
     def test_every_action_has_an_example(self):
         actions = {r["event"]["action"] for r in self.audit}

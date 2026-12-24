@@ -154,7 +154,7 @@ reasons! {
     NonceInvalid                 => "nonce_invalid",                   AttestationToken,   High;
     /// The nonce was already used: a replay, or a network-stack resend.
     NonceReplay                  => "nonce_replay",                    AttestationToken,   High;
-    /// The token is not base64, is too short, or carries no valid EC point.
+    /// The token is not base64 or is too short.
     TokenMalformed               => "token_malformed",                 AttestationToken,   High;
     /// The token did not decrypt with this proxy's key: forged, corrupted, or
     /// built for a different proxy.
@@ -577,12 +577,13 @@ impl RequestAudit {
         self.attestation.key = Some(key);
     }
 
-    /// The request is refused.  `message` must not contain the URL path.
+    /// The request is refused (or hit an internal error).  `message` must not
+    /// contain the URL path.
     pub fn reject(&mut self, reason: Reason, message: impl Into<String>) {
-        self.action = Some(if reason == Reason::RateLimited {
-            Action::RateLimit
-        } else {
-            Action::Reject
+        self.action = Some(match reason {
+            Reason::RateLimited => Action::RateLimit,
+            Reason::InternalError => Action::Error,
+            _ => Action::Reject,
         });
         self.reason = Some(reason);
         self.message = Some(message.into());
@@ -835,10 +836,6 @@ mod tests {
     use base64::Engine as _;
     use openssl::asn1::Asn1Time;
     use openssl::bn::BigNum;
-    use openssl::ec::{EcGroup, EcKey};
-    use openssl::hash::MessageDigest;
-    use openssl::nid::Nid;
-    use openssl::pkey::PKey;
     use openssl::x509::{X509Builder, X509NameBuilder};
     use serde_json::Value;
 
@@ -1206,8 +1203,7 @@ mod tests {
 
     /// A self-signed certificate with the given subject, as base64 DER.
     fn cert_b64(subject: &[(&str, &str)]) -> String {
-        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
-        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let key = crate::test_support::any_key();
         let mut name = X509NameBuilder::new().unwrap();
         for (field, value) in subject {
             name.append_entry_by_text(field, value).unwrap();
@@ -1224,7 +1220,7 @@ mod tests {
             .unwrap();
         b.set_not_after(&Asn1Time::days_from_now(1).unwrap())
             .unwrap();
-        b.sign(&key, MessageDigest::sha256()).unwrap();
+        b.sign(&key, crate::test_support::digest()).unwrap();
         base64::engine::general_purpose::STANDARD.encode(b.build().to_der().unwrap())
     }
 
@@ -1523,6 +1519,22 @@ mod tests {
                 ex.error = Some(classify_proxy_error(&pingora_core::Error::new_up(
                     pingora_core::ErrorType::ConnectRefused,
                 )));
+                ex
+            })),
+            Audit(Box::new(|now| {
+                let mut ctx = attested("GET", now);
+                ctx.token_verified(Binding::Bound, AttestationKey::Current);
+                ctx.machine_verified(verified_machine());
+                ctx.forward();
+                let mut ex = Example::new(ctx, conn(Some(502), 0, 0), 5);
+                ex.error = Some(classify_proxy_error(
+                    &pingora_core::Error::explain(
+                        crate::UPSTREAM_TLS_PROFILE_ERROR,
+                        "the upstream negotiated TLSv1.2 with AES256-GCM-SHA384, \
+                         which [proxy].upstream_tls_profile = \"cnsa2\" does not allow",
+                    )
+                    .into_up(),
+                ));
                 ex
             })),
             Audit(Box::new(|now| {
@@ -1850,5 +1862,32 @@ mod tests {
             written(example, "", &mut in_examples);
         }
         assert_eq!(in_schema, in_examples);
+    }
+
+    #[test]
+    fn internal_error_reject_records_error_action() {
+        let conn = Connection {
+            proxy: None,
+            client: None,
+            tls_client_subject: None,
+            status_code: Some(500),
+            request_body_bytes: 0,
+            response_body_bytes: 0,
+        };
+
+        let mut before_token = RequestAudit::new(false);
+        before_token.reject(Reason::InternalError, "hasher init failed");
+        let rec = before_token.test_record(&conn);
+        assert_eq!(rec.event.action, Action::Error);
+        assert_eq!(rec.event.reason, Some(Reason::InternalError));
+        assert_eq!(rec.attestation.status, AttestationStatus::NotEvaluated);
+
+        let mut after_token = RequestAudit::new(false);
+        after_token.token_verified(Binding::Bound, AttestationKey::Current);
+        after_token.reject(Reason::InternalError, "hasher update failed");
+        let rec = after_token.test_record(&conn);
+        assert_eq!(rec.event.action, Action::Error);
+        assert_eq!(rec.event.reason, Some(Reason::InternalError));
+        assert_eq!(rec.attestation.status, AttestationStatus::Incomplete);
     }
 }

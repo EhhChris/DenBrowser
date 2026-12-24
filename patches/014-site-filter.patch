@@ -16,7 +16,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # SEMANTICS:
 #
-#   - Only http:// and https:// URLs are filtered.  Browser-internal URIs
+#   - Only http://, https://, ws://, and wss:// URLs are filtered.  Browser-internal URIs
 #     (about:, chrome:, resource:, moz-extension:, data:, blob:, etc.) are
 #     never blocked by this patch, as they are required for the browser UI to
 #     function.
@@ -47,8 +47,13 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   nsHttpChannel::AsyncOpen (netwerk/protocol/http/nsHttpChannel.cpp)
 #   Authoritative enforcement for every HTTP/HTTPS channel before upload
 #   normalization, cache lookup, service-worker interception, or network I/O.
-#   This covers fetch/XHR, subresources, beacons, WebSocket handshakes,
-#   redirects, and other callers that never pass through docshell.
+#   This covers fetch/XHR, subresources, beacons, redirects, and other callers
+#   that never pass through docshell.
+#
+#   WebSocketChannel::AsyncOpenNative (netwerk/protocol/websocket/WebSocketChannel.cpp)
+#   Filters ws:// and wss:// before the WebSocket code looks up the hostname.
+#   The HTTP channel it opens later is filtered too, but only after that DNS
+#   query has gone out.
 #
 # USER-VISIBLE BLOCK MESSAGE:
 #
@@ -129,10 +134,10 @@ index c7adad5d5165..d89ec3e4f460 100644
  networkProtocolError=Firefox has experienced a network protocol violation that cannot be repaired.
 diff --git a/netwerk/base/DenBrowserSiteFilter.h b/netwerk/base/DenBrowserSiteFilter.h
 new file mode 100644
-index 000000000000..60dbd7bb5fad
+index 000000000000..facf24ce3eaf
 --- /dev/null
 +++ b/netwerk/base/DenBrowserSiteFilter.h
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,78 @@
 +/* This Source Code Form is subject to the terms of the Mozilla Public
 + * License, v. 2.0. If a copy of the MPL was not distributed with this
 + * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
@@ -160,11 +165,24 @@ index 000000000000..60dbd7bb5fad
 +// ── DEN END: SITE_BLACKLIST ──
 +
 +inline bool SiteHostMatches(const nsACString& aHost, const char* aPattern) {
-+  nsDependentCString pattern(aPattern);
-+  if (aHost.Equals(pattern)) return true;
-+  if (aHost.Length() > pattern.Length() + 1) {
-+    return aHost.CharAt(aHost.Length() - pattern.Length() - 1) == '.' &&
-+           Substring(aHost, aHost.Length() - pattern.Length()).Equals(pattern);
++  if (!aPattern) return false;
++  size_t hostLen = aHost.Length();
++  while (hostLen > 0 && aHost.CharAt(hostLen - 1) == '.') {
++    --hostLen;
++  }
++  nsDependentCString rawPattern(aPattern);
++  size_t patLen = rawPattern.Length();
++  while (patLen > 0 && rawPattern.CharAt(patLen - 1) == '.') {
++    --patLen;
++  }
++  if (hostLen == 0 || patLen == 0) return false;
++  const auto host = Substring(aHost, 0, hostLen);
++  const auto pattern = Substring(rawPattern, 0, patLen);
++  if (host.Equals(pattern, nsCaseInsensitiveCStringComparator)) return true;
++  if (hostLen > patLen + 1) {
++    return host.CharAt(hostLen - patLen - 1) == '.' &&
++           Substring(host, hostLen - patLen)
++               .Equals(pattern, nsCaseInsensitiveCStringComparator);
 +  }
 +  return false;
 +}
@@ -174,7 +192,8 @@ index 000000000000..60dbd7bb5fad
 +
 +  nsAutoCString scheme;
 +  if (NS_FAILED(aURI->GetScheme(scheme))) return false;
-+  if (!scheme.EqualsLiteral("http") && !scheme.EqualsLiteral("https")) {
++  if (!scheme.EqualsLiteral("http") && !scheme.EqualsLiteral("https") &&
++      !scheme.EqualsLiteral("ws") && !scheme.EqualsLiteral("wss")) {
 +    return true;
 +  }
 +
@@ -198,7 +217,7 @@ index 000000000000..60dbd7bb5fad
 +
 +#endif  // DenBrowserSiteFilter_h__
 diff --git a/netwerk/base/moz.build b/netwerk/base/moz.build
-index baf48c8f5d46..e43c9cea6329 100644
+index e9848c403e71..73d348478368 100644
 --- a/netwerk/base/moz.build
 +++ b/netwerk/base/moz.build
 @@ -127,6 +127,7 @@ XPIDL_MODULE = "necko"
@@ -210,7 +229,7 @@ index baf48c8f5d46..e43c9cea6329 100644
      "nsASocketHandler.h",
      "nsAsyncRedirectVerifyHelper.h",
 diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
-index eed4a1b9225a..885db4cfedd2 100644
+index fdbc2a2ad1c6..3656265afaf6 100644
 --- a/netwerk/protocol/http/nsHttpChannel.cpp
 +++ b/netwerk/protocol/http/nsHttpChannel.cpp
 @@ -6,6 +6,7 @@
@@ -238,3 +257,31 @@ index eed4a1b9225a..885db4cfedd2 100644
    if (MaybeWaitForUploadStreamNormalization(listener, nullptr)) {
      return NS_OK;
    }
+diff --git a/netwerk/protocol/websocket/WebSocketChannel.cpp b/netwerk/protocol/websocket/WebSocketChannel.cpp
+index 57187c335fe3..40e4d6360d3e 100644
+--- a/netwerk/protocol/websocket/WebSocketChannel.cpp
++++ b/netwerk/protocol/websocket/WebSocketChannel.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "WebSocketChannel.h"
+ 
++#include "DenBrowserSiteFilter.h"
++
+ #include "WebSocketConnectionBase.h"
+ #include "WebSocketFrame.h"
+ #include "WebSocketLog.h"
+@@ -3565,6 +3567,14 @@ WebSocketChannel::AsyncOpenNative(nsIURI* aURI, const nsACString& aOrigin,
+     return NS_OK;
+   }
+ 
++  // DenBrowser: apply the site filter here, before the code below looks up the
++  // hostname.  The HTTP channel's own check would come after that DNS query.
++  if (!denbrowser::SiteAllowed(mURI)) {
++    LOG(("WebSocketChannel::AsyncOpen blocked %s by DenBrowser site filter\n",
++         mURI->GetSpecOrDefault().get()));
++    return NS_ERROR_BLOCKED_BY_POLICY;
++  }
++
+   mURI->GetHostPort(mHost);
+ 
+   mRandomGenerator = mozilla::components::RandomGenerator::Service(&rv);

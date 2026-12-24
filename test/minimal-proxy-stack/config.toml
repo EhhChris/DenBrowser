@@ -2,6 +2,7 @@
 [proxy]
 listen = "0.0.0.0:8081"
 upstream = "upstream:443"
+# Default upstream_tls_profile ("cnsa2") matches nginx.conf.
 tls_cert = "/run/secrets/proxy_tls_cert"
 tls_key = "/run/secrets/proxy_tls_key"
 

@@ -7,6 +7,7 @@
 mod env;
 
 use serde::Deserialize;
+use zeroize::Zeroizing;
 
 /// Top-level proxy configuration. New feature sections are added as sibling
 /// tables here. Optional features default to "off / no-op"; required empty
@@ -44,8 +45,8 @@ pub struct Config {
 /// These values are required at startup.  Keeping them in the same file as the
 /// attestation and access-control settings makes a deployment self-contained:
 /// selecting a config file selects the complete proxy instance.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
 pub struct ProxyConfig {
     /// Address and port for the TLS listener, for example `0.0.0.0:8081`.
     #[serde(default)]
@@ -81,6 +82,11 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub upstream_present_tls_cert: bool,
 
+    /// What the TLS connection to the upstream must negotiate before a request
+    /// is sent over it: `"cnsa2"` (the default), `"cnsa1"` or `"legacy"`.  See
+    /// [`UpstreamTlsProfile`].
+    pub upstream_tls_profile: String,
+
     /// Path to the TLS server certificate chain in PEM format.
     #[serde(default)]
     pub tls_cert: String,
@@ -103,9 +109,84 @@ pub struct ProxyConfig {
     /// against the proxy's working directory, as `tls_key` does.
     #[serde(default)]
     pub tls_key_passphrase_file: String,
+
+    /// Signature algorithms for the listener's handshakes and its mTLS clients,
+    /// as an OpenSSL list.  Empty means `listener_tls::SIGNATURE_ALGORITHMS`,
+    /// which has none for P-256 or P-521 keys.
+    #[serde(default)]
+    pub tls_signature_algorithms: String,
+
+    /// Threads that handle requests.
+    pub threads: usize,
+
+    /// Separate threads for the listener's TLS handshakes, so that many new
+    /// connections don't slow down open ones.
+    pub handshake_threads: usize,
+}
+
+/// The most threads `[proxy].threads` or `[proxy].handshake_threads` can ask for.
+const MAX_THREADS: usize = 256;
+
+/// `[proxy].upstream_tls_profile`: what the upstream connection has to negotiate
+/// before a request is sent over it.  `upstream_tls` applies it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpstreamTlsProfile {
+    /// CNSA 2.0: TLS 1.3, `TLS_AES_256_GCM_SHA384`, ML-KEM-1024.
+    #[default]
+    Cnsa2,
+    /// Also allows CNSA 1.0: ECDH on P-384, and TLS 1.2 with
+    /// `ECDHE-*-AES256-GCM-SHA384`.
+    Cnsa1,
+    /// Pingora's default TLS parameters, unchecked.
+    Legacy,
+}
+
+impl UpstreamTlsProfile {
+    /// The name the config file uses for this profile.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cnsa2 => "cnsa2",
+            Self::Cnsa1 => "cnsa1",
+            Self::Legacy => "legacy",
+        }
+    }
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            listen: String::new(),
+            upstream: String::new(),
+            upstream_ca: String::new(),
+            upstream_skip_hostname_verification: false,
+            upstream_present_tls_cert: false,
+            upstream_tls_profile: UpstreamTlsProfile::Cnsa2.name().to_owned(),
+            tls_cert: String::new(),
+            tls_key: String::new(),
+            tls_key_passphrase: Secret::default(),
+            tls_key_passphrase_file: String::new(),
+            tls_signature_algorithms: String::new(),
+            threads: 1,
+            handshake_threads: 1,
+        }
+    }
 }
 
 impl ProxyConfig {
+    /// Parse `[proxy].upstream_tls_profile` after environment expansion.
+    pub fn upstream_tls_profile(&self) -> anyhow::Result<UpstreamTlsProfile> {
+        match self.upstream_tls_profile.as_str() {
+            "cnsa2" => Ok(UpstreamTlsProfile::Cnsa2),
+            "cnsa1" => Ok(UpstreamTlsProfile::Cnsa1),
+            "legacy" => Ok(UpstreamTlsProfile::Legacy),
+            other => anyhow::bail!(
+                "[proxy].upstream_tls_profile must be one of \"cnsa2\", \"cnsa1\", \"legacy\" \
+                 (got {other:?})"
+            ),
+        }
+    }
+
     /// Reject a missing core setting before Pingora starts.  Empty defaults
     /// keep deserialization backwards-compatible and make the startup error
     /// identify the exact field that must be added to an older config.
@@ -118,6 +199,15 @@ impl ProxyConfig {
         ] {
             if value.trim().is_empty() {
                 anyhow::bail!("[proxy].{name} is required");
+            }
+        }
+        self.upstream_tls_profile()?;
+        for (name, value) in [
+            ("threads", self.threads),
+            ("handshake_threads", self.handshake_threads),
+        ] {
+            if !(1..=MAX_THREADS).contains(&value) {
+                anyhow::bail!("[proxy].{name} must be from 1 to {MAX_THREADS} (got {value})");
             }
         }
         // Two sources for one secret would leave the reader guessing which one
@@ -178,9 +268,17 @@ impl Default for HealthConfig {
 /// be able to leak it.
 ///
 /// A new `Secret` setting must also be listed in [`SECRET_SETTINGS`].
-#[derive(Clone, Default, Deserialize)]
-#[serde(transparent)]
-pub struct Secret(String);
+#[derive(Clone, Default)]
+pub struct Secret(Zeroizing<String>);
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        String::deserialize(deserializer).map(|s| Self(Zeroizing::new(s)))
+    }
+}
 
 /// Every [`Secret`] setting, by the path config errors print.  A `${NAME}`
 /// expansion error in one of these names the setting but not the variable:
@@ -195,13 +293,13 @@ impl Secret {
 
     /// The secret itself, for the code that actually consumes it.
     pub fn expose(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
 impl From<&str> for Secret {
     fn from(value: &str) -> Self {
-        Self(value.to_owned())
+        Self(Zeroizing::new(value.to_owned()))
     }
 }
 
@@ -218,22 +316,18 @@ impl std::fmt::Debug for Secret {
 
 /// `[attestation]` — the proxy's own attestation key material.
 ///
-/// The private key is what decrypts per-request ECIES tokens,
+/// The private key is what decrypts per-request attestation tokens,
 /// so a proxy without it cannot verify anything.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AttestationConfig {
-    /// Path to the EC P-256 attestation private key, SEC1 PEM — the private
-    /// half of the public key baked into the browser build for this proxy
-    /// (`scripts/gen-attest-key.sh --name <proxy>` writes both).  Relative
-    /// paths resolve against the proxy's working directory, as `client_ca`
-    /// does.  Required; startup aborts when it is unset, unreadable, or not a
-    /// parseable EC key.
+    /// Path to this proxy's ML-KEM-1024 private key, unencrypted PKCS#8 PEM
+    /// (`scripts/gen-attest-key.sh --name <proxy>`).  Required.
     #[serde(default)]
     pub private_key: String,
 
-    /// Path to the previous browser build's attestation private key, SEC1 PEM,
-    /// accepted alongside `private_key`.  Blank for none.
+    /// Path to the previous browser build's attestation private key, in the
+    /// same form, accepted alongside `private_key`.  Blank for none.
     #[serde(default)]
     pub previous_private_key: String,
 }
@@ -562,8 +656,10 @@ impl Config {
     /// variable references in its string values, and return a descriptive
     /// error (with the file path) on any I/O, parse, or expansion failure.
     pub fn load(path: &str) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("cannot read config {path}: {e}"))?;
+        let text = Zeroizing::new(
+            std::fs::read_to_string(path)
+                .map_err(|e| anyhow::anyhow!("cannot read config {path}: {e}"))?,
+        );
         Self::parse(&text, &|name| std::env::var(name))
             .map_err(|e| anyhow::anyhow!("cannot parse config {path}: {e}"))
     }
@@ -610,11 +706,16 @@ mod tests {
         // client certificate is offered unless the operator says otherwise.
         assert!(!c.proxy.upstream_skip_hostname_verification);
         assert!(!c.proxy.upstream_present_tls_cert);
+        // The strict profile unless the operator names another, and the
+        // listener's built-in signature algorithms.
+        assert_eq!(c.proxy.upstream_tls_profile().unwrap(), UpstreamTlsProfile::Cnsa2);
+        assert!(c.proxy.tls_signature_algorithms.is_empty());
         assert!(c.proxy.tls_cert.is_empty());
         assert!(c.proxy.tls_key.is_empty());
         // Optional: a plaintext key needs no passphrase.
         assert!(c.proxy.tls_key_passphrase.is_empty());
         assert!(c.proxy.tls_key_passphrase_file.is_empty());
+        assert_eq!((c.proxy.threads, c.proxy.handshake_threads), (1, 1));
         assert!(!c.rate_limiting.enabled);
         assert_eq!(c.rate_limiting.max_requests, 0);
         assert!(c.rate_limiting.rules.is_empty());
@@ -676,6 +777,75 @@ mod tests {
         assert!(
             toml::from_str::<Config>("[proxy]\nupstream_present_tls_cert = \"yes\"\n").is_err()
         );
+    }
+
+    #[test]
+    fn parses_the_upstream_tls_profile() {
+        for (written, profile) in [
+            ("cnsa2", UpstreamTlsProfile::Cnsa2),
+            ("cnsa1", UpstreamTlsProfile::Cnsa1),
+            ("legacy", UpstreamTlsProfile::Legacy),
+        ] {
+            let c: Config =
+                toml::from_str(&format!("[proxy]\nupstream_tls_profile = \"{written}\"\n")).unwrap();
+            assert_eq!(c.proxy.upstream_tls_profile().unwrap(), profile);
+            assert_eq!(profile.name(), written);
+        }
+        // Omitted, like every other [proxy] setting, it takes its default.
+        let c: Config = toml::from_str("[proxy]\n").unwrap();
+        assert_eq!(c.proxy.upstream_tls_profile().unwrap(), UpstreamTlsProfile::Cnsa2);
+
+        // An unknown or empty name is an error that lists the valid ones.
+        for written in ["CNSA2", "cnsa", "tls1.2", "none", ""] {
+            let c: Config = toml::from_str(&format!(
+                "[proxy]\nupstream_tls_profile = \"{written}\"\n"
+            ))
+            .unwrap();
+            let error = c.proxy.upstream_tls_profile().unwrap_err().to_string();
+            assert!(error.contains("upstream_tls_profile"), "{written}: {error}");
+            for name in ["cnsa2", "cnsa1", "legacy"] {
+                assert!(error.contains(name), "{written}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn parses_the_listener_signature_algorithms() {
+        let c: Config = toml::from_str(
+            "[proxy]\ntls_signature_algorithms = \"rsa_pss_rsae_sha384:ecdsa_secp256r1_sha256\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.proxy.tls_signature_algorithms,
+            "rsa_pss_rsae_sha384:ecdsa_secp256r1_sha256"
+        );
+    }
+
+    #[test]
+    fn thread_counts_are_parsed_and_limited() {
+        let parse = |settings: &str| {
+            let toml = format!(
+                "[proxy]\nlisten = \"a:1\"\nupstream = \"b:2\"\ntls_cert = \"c\"\n\
+                 tls_key = \"k\"\n{settings}"
+            );
+            toml::from_str::<Config>(&toml).unwrap().proxy
+        };
+        let p = parse("threads = 4\n");
+        p.validate().unwrap();
+        assert_eq!((p.threads, p.handshake_threads), (4, 1));
+        let p = parse("handshake_threads = 256\n");
+        p.validate().unwrap();
+        assert_eq!((p.threads, p.handshake_threads), (1, 256));
+
+        for name in ["threads", "handshake_threads"] {
+            for value in [0, 257] {
+                let error = parse(&format!("{name} = {value}\n"))
+                    .validate()
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(&format!("[proxy].{name} must be")), "{error}");
+            }
+        }
     }
 
     #[test]
@@ -1210,6 +1380,8 @@ mod tests {
             "LISTEN" => Ok("0.0.0.0:8081".to_owned()),
             "CERTS" => Ok("/run/secrets".to_owned()),
             "PASS" => Ok("correct horse".to_owned()),
+            "PROFILE" => Ok("cnsa1".to_owned()),
+            "SIGALGS" => Ok("rsa_pss_rsae_sha384:ecdsa_secp384r1_sha384".to_owned()),
             "WS" => Ok("ws-*.corp.example.com".to_owned()),
             "APP" => Ok("example.com".to_owned()),
             "HEALTH" => Ok("health-checker".to_owned()),
@@ -1226,6 +1398,8 @@ mod tests {
             tls_cert = "${CERTS}/proxy.crt"
             tls_key = "${CERTS}/proxy.key"
             tls_key_passphrase = "${PASS}"
+            upstream_tls_profile = "${PROFILE}"
+            tls_signature_algorithms = "${SIGALGS}"
 
             [health]
             enabled = true
@@ -1263,6 +1437,11 @@ mod tests {
         assert_eq!(c.proxy.tls_cert, "/run/secrets/proxy.crt");
         assert_eq!(c.proxy.tls_key, "/run/secrets/proxy.key");
         assert_eq!(c.proxy.tls_key_passphrase.expose(), "correct horse");
+        assert_eq!(c.proxy.upstream_tls_profile().unwrap(), UpstreamTlsProfile::Cnsa1);
+        assert_eq!(
+            c.proxy.tls_signature_algorithms,
+            "rsa_pss_rsae_sha384:ecdsa_secp384r1_sha384"
+        );
         assert!(c.health.enabled);
         assert_eq!(c.health.listen, "0.0.0.0:8082");
         assert_eq!(c.health.path, "/readyz");
@@ -1281,6 +1460,25 @@ mod tests {
         assert_eq!(c.logging.dir, "${CERTS}");
         // A passphrase from the environment is redacted like an inline one.
         assert!(!format!("{c:?}").contains("correct horse"));
+    }
+
+    #[test]
+    fn parse_rejects_invalid_expanded_upstream_tls_profile() {
+        let env = |_: &str| Ok("bogus".to_owned());
+        let c = Config::parse(
+            r#"
+            [proxy]
+            listen = "0.0.0.0:8081"
+            upstream = "backend.internal:443"
+            tls_cert = "/run/secrets/proxy.crt"
+            tls_key = "/run/secrets/proxy.key"
+            upstream_tls_profile = "${PROFILE}"
+            "#,
+            &env,
+        )
+        .unwrap();
+        let error = c.proxy.validate().unwrap_err().to_string();
+        assert!(error.contains("[proxy].upstream_tls_profile"), "{error}");
     }
 
     #[test]

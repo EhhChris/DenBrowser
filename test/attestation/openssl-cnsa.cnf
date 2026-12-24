@@ -1,0 +1,14 @@
+# Makes the Python test clients offer the proxy's ML-KEM-1024 TLS groups, because
+# Python 3.13's ssl module can't set them. The scripts point OPENSSL_CONF here
+# before they import anything that loads OpenSSL. Needs OpenSSL 3.5 or later.
+
+openssl_conf = openssl_init
+
+[openssl_init]
+ssl_conf = ssl_configuration
+
+[ssl_configuration]
+system_default = tls_defaults
+
+[tls_defaults]
+Groups = SecP384r1MLKEM1024:MLKEM1024

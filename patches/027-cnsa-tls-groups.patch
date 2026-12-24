@@ -1,0 +1,139 @@
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+# PATCH: 027-cnsa-tls-groups
+#
+# PURPOSE: Use the CNSA 2.0 TLS settings for connections to DenBrowser proxies.
+#
+# BEHAVIOR:
+#   For a host in the build-time proxy table, the browser offers only:
+#   - TLS 1.3.  Firefox can lower the maximum version for some connections
+#     (BE_CONSERVATIVE, the provider's version flags, and retries after a failed
+#     handshake).  None of that applies to proxy hosts.
+#   - TLS_AES_256_GCM_SHA384.
+#   - SecP384r1MLKEM1024 (4589, 0x11ED), as the only group and key share.
+#
+#   Other hosts keep the Firefox defaults.
+#
+# Needs 012 for denbrowser::IsProxyHost(), and 012 needs 006.
+#
+# FILES MODIFIED:
+#   security/manager/ssl/nsNSSIOLayer.cpp
+
+
+diff --git a/security/manager/ssl/nsNSSIOLayer.cpp b/security/manager/ssl/nsNSSIOLayer.cpp
+index 46de961b37f6..e587a8173e51 100644
+--- a/security/manager/ssl/nsNSSIOLayer.cpp
++++ b/security/manager/ssl/nsNSSIOLayer.cpp
+@@ -9,6 +9,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "DenBrowserAttest.h"  // denbrowser::IsProxyHost
+ #include "NSSCertDBTrustDomain.h"
+ #include "NSSErrorsService.h"
+ #include "NSSSocketControl.h"
+@@ -1486,39 +1487,55 @@ static nsresult nsSSLIOLayerSetOptions(PRFileDesc* fd, bool forSTARTTLS,
+             ("[%p] nsSSLIOLayerSetOptions: Setting compat mode failed\n", fd));
+   }
+ 
+-  // setting TLS max version
+-  uint32_t versionFlags =
+-      getTLSProviderFlagMaxVersion(infoObject->GetProviderTlsFlags());
+-  if (versionFlags) {
+-    MOZ_LOG(
+-        gPIPNSSLog, LogLevel::Debug,
+-        ("[%p] nsSSLIOLayerSetOptions: version flags %d\n", fd, versionFlags));
+-    if (versionFlags == kTLSProviderFlagMaxVersion10) {
+-      range.max = SSL_LIBRARY_VERSION_TLS_1_0;
+-    } else if (versionFlags == kTLSProviderFlagMaxVersion11) {
+-      range.max = SSL_LIBRARY_VERSION_TLS_1_1;
+-    } else if (versionFlags == kTLSProviderFlagMaxVersion12) {
++  const bool isProxyHost = denbrowser::IsProxyHost(infoObject->GetHostName());
++  uint16_t maxEnabledVersion = range.max;
++  if (isProxyHost) {
++    // DenBrowser: proxies speak only TLS 1.3, so skip everything in the other
++    // branch that can lower the version.
++    range.min = SSL_LIBRARY_VERSION_TLS_1_3;
++    range.max = SSL_LIBRARY_VERSION_TLS_1_3;
++    maxEnabledVersion = range.max;
++    if (SECSuccess != SSL_CipherPrefSet(fd, TLS_AES_128_GCM_SHA256, PR_FALSE) ||
++        SECSuccess !=
++            SSL_CipherPrefSet(fd, TLS_CHACHA20_POLY1305_SHA256, PR_FALSE) ||
++        SECSuccess != SSL_CipherPrefSet(fd, TLS_AES_256_GCM_SHA384, PR_TRUE)) {
++      return NS_ERROR_FAILURE;
++    }
++  } else {
++    // setting TLS max version
++    uint32_t versionFlags =
++        getTLSProviderFlagMaxVersion(infoObject->GetProviderTlsFlags());
++    if (versionFlags) {
++      MOZ_LOG(
++          gPIPNSSLog, LogLevel::Debug,
++          ("[%p] nsSSLIOLayerSetOptions: version flags %d\n", fd, versionFlags));
++      if (versionFlags == kTLSProviderFlagMaxVersion10) {
++        range.max = SSL_LIBRARY_VERSION_TLS_1_0;
++      } else if (versionFlags == kTLSProviderFlagMaxVersion11) {
++        range.max = SSL_LIBRARY_VERSION_TLS_1_1;
++      } else if (versionFlags == kTLSProviderFlagMaxVersion12) {
++        range.max = SSL_LIBRARY_VERSION_TLS_1_2;
++      } else if (versionFlags == kTLSProviderFlagMaxVersion13) {
++        range.max = SSL_LIBRARY_VERSION_TLS_1_3;
++      } else {
++        MOZ_LOG(gPIPNSSLog, LogLevel::Error,
++                ("[%p] nsSSLIOLayerSetOptions: unknown version flags %d\n", fd,
++                 versionFlags));
++      }
++    }
++
++    if ((infoObject->GetProviderFlags() & nsISocketProvider::BE_CONSERVATIVE) &&
++        (range.max > SSL_LIBRARY_VERSION_TLS_1_2)) {
++      MOZ_LOG(gPIPNSSLog, LogLevel::Debug,
++              ("[%p] nsSSLIOLayerSetOptions: range.max limited to 1.2 due to "
++               "BE_CONSERVATIVE flag\n",
++               fd));
+       range.max = SSL_LIBRARY_VERSION_TLS_1_2;
+-    } else if (versionFlags == kTLSProviderFlagMaxVersion13) {
+-      range.max = SSL_LIBRARY_VERSION_TLS_1_3;
+-    } else {
+-      MOZ_LOG(gPIPNSSLog, LogLevel::Error,
+-              ("[%p] nsSSLIOLayerSetOptions: unknown version flags %d\n", fd,
+-               versionFlags));
+     }
+-  }
+ 
+-  if ((infoObject->GetProviderFlags() & nsISocketProvider::BE_CONSERVATIVE) &&
+-      (range.max > SSL_LIBRARY_VERSION_TLS_1_2)) {
+-    MOZ_LOG(gPIPNSSLog, LogLevel::Debug,
+-            ("[%p] nsSSLIOLayerSetOptions: range.max limited to 1.2 due to "
+-             "BE_CONSERVATIVE flag\n",
+-             fd));
+-    range.max = SSL_LIBRARY_VERSION_TLS_1_2;
++    maxEnabledVersion = range.max;
++    infoObject->AdjustForTLSIntolerance(range);
+   }
+-
+-  uint16_t maxEnabledVersion = range.max;
+-  infoObject->AdjustForTLSIntolerance(range);
+   MOZ_LOG(
+       gPIPNSSLog, LogLevel::Debug,
+       ("[%p] nsSSLIOLayerSetOptions: using TLS version range (0x%04x,0x%04x)\n",
+@@ -1584,8 +1601,15 @@ static nsresult nsSSLIOLayerSetOptions(PRFileDesc* fd, bool forSTARTTLS,
+   // nsNSSCallbacks.cpp when changing the lists here.
+   unsigned int additional_shares =
+       StaticPrefs::security_tls_client_hello_send_p256_keyshare();
+-  if (StaticPrefs::security_tls_enable_kyber() &&
+-      range.max >= SSL_LIBRARY_VERSION_TLS_1_3) {
++  if (isProxyHost) {
++    const SSLNamedGroup namedGroups[] = {ssl_grp_kem_secp384r1mlkem1024};
++    if (SECSuccess !=
++        SSL_NamedGroupConfig(fd, namedGroups, std::size(namedGroups))) {
++      return NS_ERROR_FAILURE;
++    }
++    additional_shares = 0;
++  } else if (StaticPrefs::security_tls_enable_kyber() &&
++             range.max >= SSL_LIBRARY_VERSION_TLS_1_3) {
+     const SSLNamedGroup namedGroups[] = {
+         ssl_grp_kem_mlkem768x25519, ssl_grp_ec_curve25519, ssl_grp_ec_secp256r1,
+         ssl_grp_ec_secp384r1,       ssl_grp_ec_secp521r1,  ssl_grp_ffdhe_2048,

@@ -7,7 +7,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 # PURPOSE: Pin each attestation proxy's TLS SubjectPublicKeyInfo (SPKI) into
 #          the DenBrowser build.  When the browser opens a TLS connection to a
 #          host one of the configured proxies fronts, the leaf cert's SPKI
-#          sha256 must match that proxy's build-time pin — otherwise the
+#          sha384 must match that proxy's build-time pin — otherwise the
 #          handshake is aborted before any X-DenBrowser-* attestation header
 #          is sent.
 #
@@ -21,7 +21,7 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   install, no MitM stack, etc.) because the pin is independent of the
 #   system root store.
 #
-#   Combined with patch 006's v2 attestation binding (nonce + method + path
+#   Combined with patch 006's attestation binding (nonce + method + path
 #   + body), a captured token is useless both for replay (rejected by the
 #   per-process nonce cache in the proxy) and for retargeting (plaintext
 #   binds the request), and now also cannot be captured in plaintext at all
@@ -39,7 +39,10 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #   Per proxy entry, the pin comes from either:
 #       "tls_cert":        "partner-a-tls.crt"   # cert file in build/
 #     or
-#       "tls_spki_sha256": "9f86d081…"           # 32-byte hash, hex or base64
+#       "tls_spki_sha384": "768412320f7b…"       # 48-byte hash, hex or base64
+#
+#   The pin is SHA-384, to match the CNSA 2.0 profile.  build.sh rejects SHA-256
+#   pins.
 #
 #   To produce a cert (and its pin) for a proxy:
 #       ./scripts/gen-proxy-tls.sh --name partner-a          # self-signed dev
@@ -60,6 +63,11 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # INTEGRATION POINT:
 #
+#   Firefox can use one HTTP/2 connection for several hostnames.  This patch stops
+#   that when any of them is a proxy host (IsAcceptableForHost() in
+#   CommonSocketControl.cpp), because the pin is checked only for the hostname the
+#   connection was opened for.
+#
 #   The check runs inside NSS's AuthCertificateHook, which is called by
 #   libssl during the TLS handshake before any application data flows.
 #   Failure path returns SECFailure with SSL_ERROR_BAD_CERTIFICATE; the
@@ -77,86 +85,70 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 
 diff --git a/netwerk/base/DenBrowserAttest.cpp b/netwerk/base/DenBrowserAttest.cpp
-index 3901a65eb6b1..b93111abbab1 100644
+index 93037bf4218b..fc65a53c864f 100644
 --- a/netwerk/base/DenBrowserAttest.cpp
 +++ b/netwerk/base/DenBrowserAttest.cpp
-@@ -32,6 +32,8 @@
+@@ -36,6 +36,8 @@
  
  #include "DenBrowserAttest.h"
  
 +#include "cert.h"
 +#include "certt.h"
  #include "keyhi.h"
+ #include "kyber.h"
  #include "mozilla/Base64.h"
- #include "mozilla/Logging.h"
-@@ -52,6 +54,7 @@
- #include "secasn1.h"
- #include "secitem.h"
+@@ -59,6 +61,7 @@
  
+ #include <algorithm>
+ #include <cstdint>
 +#include <cstring>
  #include <iterator>  // std::size
  
  namespace denbrowser {
-@@ -517,4 +520,86 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
+@@ -600,4 +603,74 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
    return NS_OK;
  }
  
 +// ── Proxy SPKI pin verification ──────────────────────────────────────────────
 +//
 +// The browser refuses to complete a TLS handshake to a proxy's domain unless
-+// the leaf cert's SubjectPublicKeyInfo sha256 matches the pin recorded for
-+// that proxy in the build-time table above.  This shuts off the local-sniffer
-+// threat: a co-resident attacker on this machine sees only TLS ciphertext
-+// between the browser and a proxy, and can't impersonate one with a different
-+// cert (no rogue CA install, no MitM stack, etc.).
-+//
-+// Each partner proxy carries its own pin, so rotating one partner's TLS cert
-+// does not disturb the others — but it does still require a DenBrowser rebuild
-+// (see the patch header).
++// the leaf cert's SubjectPublicKeyInfo sha384 matches the pin recorded for
++// that proxy in the build-time table above.
 +
-+// Returns NS_OK and writes 32 bytes of sha256(SubjectPublicKeyInfo) into
-+// aOut, given the DER bytes of an X.509 certificate.
-+static nsresult Sha256OfLeafSpki(mozilla::Span<const uint8_t> aCertDer,
-+                                 uint8_t aOut[32]) {
++static constexpr size_t kSpkiPinBytes = 48;
++
++static nsresult Sha384OfLeafSpki(mozilla::Span<const uint8_t> aCertDer,
++                                 uint8_t aOut[kSpkiPinBytes]) {
 +  if (aCertDer.IsEmpty()) return NS_ERROR_INVALID_ARG;
 +
 +  SECItem certItem = {siBuffer,
 +                      const_cast<uint8_t*>(aCertDer.Elements()),
 +                      static_cast<unsigned int>(aCertDer.Length())};
 +  // CERT_NewTempCertificate, not CERT_DecodeDERCertificate: the latter is not
-+  // exported from nss3.dll (absent from security/nss/lib/nss/nss.def), so
-+  // referencing it fails to link into xul.  This is the same call PSM itself
-+  // uses to parse a peer cert (see NSSSocketControl.cpp).  copyDER=true so the
-+  // cert owns its bytes and does not alias aCertDer.
++  // exported from nss3.dll (absent from security/nss/lib/nss/nss.def).
 +  mozilla::UniqueCERTCertificate cert(CERT_NewTempCertificate(
 +      CERT_GetDefaultCertDB(), &certItem, nullptr, false, true));
 +  if (!cert) return NS_ERROR_FAILURE;
 +
-+  // Re-encode the parsed SubjectPublicKeyInfo to be sure we hash the full
-+  // SPKI (algorithm identifier + BIT STRING) per RFC 7469, not just the
-+  // raw public-key octets.
++  // As in RFC 7469, the pin covers the whole SubjectPublicKeyInfo, so re-encode it.
 +  SECItem* spkiDer = SEC_ASN1EncodeItem(
 +      nullptr, nullptr, &cert->subjectPublicKeyInfo,
 +      SEC_ASN1_GET(CERT_SubjectPublicKeyInfoTemplate));
 +  if (!spkiDer) return NS_ERROR_FAILURE;
 +
 +  SECStatus rv =
-+      PK11_HashBuf(SEC_OID_SHA256, aOut, spkiDer->data, spkiDer->len);
++      PK11_HashBuf(SEC_OID_SHA384, aOut, spkiDer->data, spkiDer->len);
 +  SECITEM_FreeItem(spkiDer, PR_TRUE);
 +  return (rv == SECSuccess) ? NS_OK : NS_ERROR_FAILURE;
 +}
 +
 +bool VerifyProxyPin(const nsACString& aHost,
 +                    mozilla::Span<const uint8_t> aLeafCertDer) {
-+  // Not one of our proxies' domains (or an unconfigured build) → the pin is
-+  // inert and this host is none of our business.
 +  int32_t proxyIndex = FindProxyForHost(aHost);
 +  if (proxyIndex < 0) return true;
 +
 +  const DenProxyEntry& entry = kDenProxies[proxyIndex];
 +  if (!entry.mSpkiPin) {
-+    // Proxy configured without a pin: attestation still applies, but this hop
-+    // is not bound to a specific server cert.
 +    MOZ_LOG(sLog, mozilla::LogLevel::Warning,
 +            ("DenBrowserAttest: proxy \"%s\" has no TLS pin configured — "
 +             "host=%s is not pin-checked.",
@@ -164,13 +156,13 @@ index 3901a65eb6b1..b93111abbab1 100644
 +    return true;
 +  }
 +
-+  uint8_t hash[32];
-+  if (NS_FAILED(Sha256OfLeafSpki(aLeafCertDer, hash))) {
++  uint8_t hash[kSpkiPinBytes];
++  if (NS_FAILED(Sha384OfLeafSpki(aLeafCertDer, hash))) {
 +    MOZ_LOG(sLog, mozilla::LogLevel::Error,
 +            ("DenBrowserAttest: SPKI hashing failed for host=%s (proxy "
 +             "\"%s\") — pin REJECT.",
 +             nsPromiseFlatCString(aHost).get(), entry.mName));
-+    return false;  // fail-closed
++    return false;
 +  }
 +
 +  if (std::memcmp(hash, entry.mSpkiPin, sizeof(hash)) != 0) {
@@ -183,9 +175,13 @@ index 3901a65eb6b1..b93111abbab1 100644
 +  return true;
 +}
 +
++bool IsProxyHost(const nsACString& aHost) {
++  return FindProxyForHost(aHost) >= 0;
++}
++
  }  // namespace denbrowser
 diff --git a/netwerk/base/DenBrowserAttest.h b/netwerk/base/DenBrowserAttest.h
-index f27f77b7448f..8e4d82302b7c 100644
+index be2e99f83a1c..47706c95dc47 100644
 --- a/netwerk/base/DenBrowserAttest.h
 +++ b/netwerk/base/DenBrowserAttest.h
 @@ -6,6 +6,8 @@
@@ -197,39 +193,53 @@ index f27f77b7448f..8e4d82302b7c 100644
  
  class nsIInputStream;
  class nsIURI;
-@@ -66,6 +68,30 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
+@@ -67,6 +69,18 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
                            nsIInputStream* aUploadStream,
                            uint64_t aUploadLength);
  
 +/**
-+ * VerifyProxyPin — return false to abort a TLS handshake when the peer
-+ * claims to be one of our attestation proxies but presents the wrong public
-+ * key.
-+ *
-+ * Called from SSLServerCertVerification.cpp::AuthCertificateHook before any
-+ * application data flows.  The pins live in the same build-time proxy table
-+ * AddAttestHeaders() selects keys from, so each partner proxy is pinned to its
-+ * own TLS cert.  Behaviour:
-+ *
-+ *   - If `aHost` is claimed by no proxy entry, returns true — this function
-+ *     only constrains proxy hops, not other TLS connections.  An unconfigured
-+ *     build (empty table) therefore passes everything, and dev builds work
-+ *     normally.
-+ *   - If the matching entry has no pin configured, returns true.
-+ *   - Otherwise, decodes `aLeafCertDer`, computes sha256(SubjectPublicKeyInfo),
-+ *     and returns true iff it matches that entry's pin.
-+ *
-+ * On any decode/hash failure with a configured pin, returns false
-+ * (fail-closed: a broken cert isn't allowed to bypass the pin).
++ * Whether a TLS handshake with `aHost` may go on.  False when the host has a pin
++ * and the key in `aLeafCertDer` doesn't match it or can't be hashed.
 + */
 +bool VerifyProxyPin(const nsACString& aHost,
 +                    mozilla::Span<const uint8_t> aLeafCertDer);
 +
++/**
++ * Whether a proxy in the build-time table serves `aHost`.  Safe on any thread.
++ */
++bool IsProxyHost(const nsACString& aHost);
++
  }  // namespace denbrowser
  
  #endif  // DenBrowserAttest_h__
+diff --git a/security/manager/ssl/CommonSocketControl.cpp b/security/manager/ssl/CommonSocketControl.cpp
+index 659ff27b3045..866c6132431c 100644
+--- a/security/manager/ssl/CommonSocketControl.cpp
++++ b/security/manager/ssl/CommonSocketControl.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "CommonSocketControl.h"
+ 
++#include "DenBrowserAttest.h"  // denbrowser::IsProxyHost
+ #include "PublicKeyPinningService.h"
+ #include "SharedCertVerifier.h"
+ #include "mozilla/ErrorResult.h"
+@@ -199,6 +200,13 @@ CommonSocketControl::IsAcceptableForHost(const nsACString& hostname,
+     return NS_OK;
+   }
+ 
++  // DenBrowser: don't reuse a connection for another hostname when either one is
++  // a proxy host.  Its pin and TLS settings were chosen for the first hostname.
++  if (denbrowser::IsProxyHost(hostname) ||
++      denbrowser::IsProxyHost(GetHostName())) {
++    return NS_OK;
++  }
++
+   // Before checking the server certificate we need to make sure the
+   // handshake has completed.
+   if (!mHandshakeCompleted || !HasServerCert()) {
 diff --git a/security/manager/ssl/SSLServerCertVerification.cpp b/security/manager/ssl/SSLServerCertVerification.cpp
-index 0b3918f9d55f..39bcd6069743 100644
+index 0b3918f9d55f..596b4bf5852a 100644
 --- a/security/manager/ssl/SSLServerCertVerification.cpp
 +++ b/security/manager/ssl/SSLServerCertVerification.cpp
 @@ -102,6 +102,7 @@
@@ -240,27 +250,23 @@ index 0b3918f9d55f..39bcd6069743 100644
  #include "cert.h"
  #include "mozilla/Assertions.h"
  #include "mozilla/RefPtr.h"
-@@ -965,6 +966,24 @@ SECStatus AuthCertificateHook(void* arg, PRFileDesc* fd, PRBool checkSig,
+@@ -965,6 +966,20 @@ SECStatus AuthCertificateHook(void* arg, PRFileDesc* fd, PRBool checkSig,
    nsTArray<nsTArray<uint8_t>> peerCertsBytes =
        CreateCertBytesArray(peerCertChain);
  
-+  // ── DenBrowser proxy SPKI pin ──────────────────────────────────────────────
-+  // Reject the handshake before any application data flows if the
-+  // hostname matches our configured attestation-proxy host AND the leaf
-+  // cert's SPKI does not match the build-time pin.  Inert for any other
-+  // host and for unconfigured builds (kProxyHost empty / hash all-zero).
-+  // Prevents a co-resident attacker on this machine from MitMing the
-+  // proxy hop and harvesting X-DenBrowser-* attestation headers in cleartext.
-+  if (!peerCertsBytes.IsEmpty() &&
-+      !denbrowser::VerifyProxyPin(
-+          socketInfo->GetHostName(),
-+          mozilla::Span<const uint8_t>(peerCertsBytes[0]))) {
++  // DenBrowser: a proxy host has to present the key pinned for it at build time.
++  // This runs before any application data is sent.  Having no certificate at all
++  // counts as a mismatch.
++  mozilla::Span<const uint8_t> leafCertDer =
++      peerCertsBytes.IsEmpty()
++          ? mozilla::Span<const uint8_t>()
++          : mozilla::Span<const uint8_t>(peerCertsBytes[0]);
++  if (!denbrowser::VerifyProxyPin(socketInfo->GetHostName(), leafCertDer)) {
 +    MOZ_LOG(gPIPNSSLog, LogLevel::Error,
 +            ("[%p] DenBrowser proxy pin failed; aborting handshake\n", fd));
 +    PR_SetError(SSL_ERROR_BAD_CERTIFICATE, 0);
 +    return SECFailure;
 +  }
-+  // ────────────────────────────────────────────────────────────────────────
 +
    // SSL_PeerStapledOCSPResponses will never return a non-empty response if
    // OCSP stapling wasn't enabled because libssl wouldn't have let the server

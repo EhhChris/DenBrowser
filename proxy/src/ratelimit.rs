@@ -54,6 +54,23 @@ struct Rule {
     limit: Limit,
 }
 
+/// Lowercase the host at the start of `pattern` and drop its trailing dot, as
+/// `request_filter` does to the request's host.
+///
+/// This stops at the first `/` or wildcard.  `*` also matches `/`, so anything
+/// after it may be part of the path, where case matters: `*Login*` has to keep
+/// matching `/Login`.
+fn normalize_pattern(pattern: &str) -> String {
+    let end = pattern
+        .find(['/', '*', '?', '[', '{', '\\'])
+        .unwrap_or(pattern.len());
+    let (mut host, rest) = pattern.split_at(end);
+    if rest.starts_with('/') {
+        host = host.trim_end_matches('.');
+    }
+    format!("{}{rest}", host.to_ascii_lowercase())
+}
+
 /// The assembled rate limiter.  Built once at startup from config and shared
 /// (immutably) across all worker threads — the interior counters are
 /// thread-safe.
@@ -91,7 +108,8 @@ impl RateLimiter {
                     r.max_requests
                 );
             }
-            let matcher = Glob::new(&r.pattern)
+            let normalized = normalize_pattern(&r.pattern);
+            let matcher = Glob::new(&normalized)
                 .map_err(|e| anyhow::anyhow!("invalid rate-limit pattern {:?}: {e}", r.pattern))?
                 .compile_matcher();
             rules.push(Rule {
@@ -255,5 +273,70 @@ mod tests {
         assert!(rl.admit(&ip(), "example.com/secrets/a"));
         assert!(rl.admit(&ip(), "example.com/secrets/b"));
         assert!(!rl.admit(&ip(), "example.com/secrets/c"));
+    }
+
+    #[test]
+    fn rule_host_prefix_is_normalized_while_path_stays_case_sensitive() {
+        let cfg = RateLimitConfig {
+            enabled: true,
+            window_secs: 0,
+            max_requests: 0,
+            rules: vec![RuleConfig {
+                pattern: "Example.COM./Secrets/*".into(),
+                window_secs: 3600,
+                max_requests: 1,
+            }],
+        };
+        let rl = RateLimiter::from_config(&cfg).unwrap().unwrap();
+        assert!(rl.admit(&ip(), "example.com/Secrets/a"));
+        assert!(!rl.admit(&ip(), "example.com/Secrets/b"));
+        // Different path case does not match the rule.
+        assert!(rl.admit(&ip(), "example.com/secrets/a"));
+    }
+
+    #[test]
+    fn a_wildcard_before_the_path_keeps_the_path_case_sensitive() {
+        for (pattern, hit, miss) in [
+            ("*Login*", "example.com/Login", "example.com/login"),
+            ("*Admin/*", "example.com/Admin/x", "example.com/admin/x"),
+            ("*.PDF", "example.com/a.PDF", "example.com/a.pdf"),
+            ("Example.COM*Admin*", "example.com/Admin/x", "example.com/admin/x"),
+            ("example.*/Login", "example.com/Login", "example.com/login"),
+            ("example.co[mn]/Login", "example.com/Login", "example.com/login"),
+            ("{a,b}.example.com/Login", "a.example.com/Login", "a.example.com/login"),
+        ] {
+            let cfg = RateLimitConfig {
+                enabled: true,
+                window_secs: 0,
+                max_requests: 0,
+                rules: vec![RuleConfig {
+                    pattern: pattern.into(),
+                    window_secs: 3600,
+                    max_requests: 1,
+                }],
+            };
+            let rl = RateLimiter::from_config(&cfg).unwrap().unwrap();
+            assert!(rl.admit(&ip(), hit), "{pattern}");
+            assert!(!rl.admit(&ip(), hit), "{pattern} must limit {hit}");
+            for _ in 0..2 {
+                assert!(rl.admit(&ip(), miss), "{pattern} must not limit {miss}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_literal_host_prefix_is_normalized() {
+        for (written, normalized) in [
+            ("Example.COM./Secrets/*", "example.com/Secrets/*"),
+            ("Example.COM/A.B./C", "example.com/A.B./C"),
+            // This dot separates two labels, so it stays.
+            ("Example.*/A", "example.*/A"),
+            ("Example.COM", "example.com"),
+            ("*.Example.COM/A", "*.Example.COM/A"),
+            ("/A", "/A"),
+            ("", ""),
+        ] {
+            assert_eq!(normalize_pattern(written), normalized, "{written}");
+        }
     }
 }

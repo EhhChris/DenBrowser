@@ -33,6 +33,7 @@ services:
     restart: unless-stopped
 
   upstream:
+    # nginx.conf needs OpenSSL 3.5 or later, which Alpine has from 3.22.
     image: nginx:alpine
     configs:
       - source: nginx_config
@@ -51,7 +52,8 @@ services:
     networks:
       - upstream
     healthcheck:
-      test: ["CMD-SHELL", "wget --quiet --spider --no-check-certificate https://127.0.0.1/health"]
+      # BusyBox wget has no TLS 1.3, so this uses nginx.conf's plain HTTP port.
+      test: ["CMD-SHELL", "wget --quiet --spider http://127.0.0.1:8080/health"]
       interval: 5s
       timeout: 3s
       retries: 5
@@ -91,6 +93,7 @@ services:
       # The proxy resolves this name on its separate upstream network. A cert
       # naming it is validly issued but cannot match this client's source IP.
       DENBROWSER_MACHINE_MISMATCH_CN: upstream
+      DENBROWSER_REQUIRE_H2: "1"
       PYTHONDONTWRITEBYTECODE: "1"
     secrets:
       - proxy_tls_cert

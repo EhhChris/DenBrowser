@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DenBrowser attestation-proxy stress / load generator (v2 protocol).
+DenBrowser attestation-proxy stress / load generator (v3 protocol).
 
 This tool drives load against a single running instance of `denbrowser-proxy`
 (see proxy/src/main.rs) to answer two questions:
@@ -17,8 +17,9 @@ This tool drives load against a single running instance of `denbrowser-proxy`
 It generates three *kinds* of traffic, mirroring exactly what the verifier in
 proxy/src/attest.rs checks:
 
-  • VALID   — a correctly-formed ECIES attestation token with the proper
-              encrypted headers.  Expect HTTP 200 (forwarded upstream).
+  • VALID   — a correctly-formed attestation token (ML-KEM-1024,
+              HKDF-SHA-384, AES-256-GCM) with the proper encrypted headers.
+              Expect HTTP 200 (forwarded upstream).
 
   • ATTACK  — structurally-valid DenBrowser traffic that trips one specific
               verifier check.  Each attack category targets a *different* check
@@ -38,7 +39,12 @@ proxy *private* key — only the public key (build/proxy-public.pem), exactly
 like a real DenBrowser build.
 
 Requirements:
-    pip install cryptography requests
+    pip install "cryptography>=48" requests     (48 is the first with ML-KEM in OpenSSL 3.5+)
+    Python whose ssl module is built on OpenSSL 3.5 or later
+
+TLS:
+    Uses test/attestation/openssl-cnsa.cnf via OPENSSL_CONF before loading
+    OpenSSL (see ``_offer_cnsa_groups``) to offer ML-KEM-1024 TLS groups.
 
 Typical usage (from repo root, proxy + target already running):
     # Find the saturation point with a realistic mix:
@@ -53,43 +59,78 @@ Typical usage (from repo root, proxy + target already running):
 See proxy/stress/README.md for the full flag reference and interpretation.
 """
 
-import argparse
-import base64
-import hashlib
 import os
-import random
-import statistics
 import sys
-import threading
-import time
-import warnings
-from collections import Counter, deque
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from typing import Optional
+
+# OpenSSL 3.5 is the first release with the ML-KEM-1024 TLS groups.
+MIN_OPENSSL = (3, 5)
+
+
+def _offer_cnsa_groups():
+    """Set OPENSSL_CONF to openssl-cnsa.cnf before OpenSSL loads (no-op if set)."""
+    if "-h" in sys.argv[1:] or "--help" in sys.argv[1:]:
+        return
+    if os.environ.get("OPENSSL_CONF"):
+        return
+    loaded = [name for name in ("_hashlib", "_ssl") if name in sys.modules]
+    if loaded:
+        raise RuntimeError(
+            f"OpenSSL was loaded (by {', '.join(loaded)}) before its "
+            "configuration was chosen; import this module first"
+        )
+    here = os.path.dirname(os.path.abspath(__file__))
+    conf = os.path.normpath(os.path.join(
+        here, "..", "..", "test", "attestation", "openssl-cnsa.cnf"))
+    if not os.path.isfile(conf):
+        sys.stderr.write(
+            f"ERROR: {conf} not found.\n"
+            "It tells OpenSSL to offer the proxy's TLS groups.  Run this script "
+            "from a full checkout, or set OPENSSL_CONF to a copy of that file.\n"
+        )
+        sys.exit(2)
+    os.environ["OPENSSL_CONF"] = conf
+
+
+_offer_cnsa_groups()
+
+import argparse  # noqa: E402
+import base64  # noqa: E402
+import functools  # noqa: E402
+import hashlib  # noqa: E402
+import random  # noqa: E402
+import ssl  # noqa: E402
+import statistics  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import warnings  # noqa: E402
+from collections import Counter, deque  # noqa: E402
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+from dataclasses import dataclass, field  # noqa: E402
+from typing import Optional  # noqa: E402
 
 try:
     import requests
     from requests.adapters import HTTPAdapter
     from urllib3.exceptions import InsecureRequestWarning
+    from cryptography.exceptions import UnsupportedAlgorithm
     from cryptography.hazmat.primitives import hashes, serialization
-    from cryptography.hazmat.primitives.asymmetric.ec import (
-        ECDH,
-        SECP256R1,
-        generate_private_key,
+    from cryptography.hazmat.primitives.asymmetric.mlkem import (
+        MLKEM1024PrivateKey,
+        MLKEM1024PublicKey,
     )
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-    from cryptography.hazmat.primitives.kdf.x963kdf import X963KDF
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 except ImportError as exc:  # pragma: no cover - dependency hint
     sys.stderr.write(
         f"missing dependency: {exc}\n"
-        "install with:  pip install cryptography requests\n"
+        'install with:  pip install "cryptography>=48" requests\n'
     )
     sys.exit(2)
 
 
 # ── Protocol constants (must match proxy/src/attest.rs) ──────────────────────
-PLAINTEXT_PREFIX = "denbrowser-attest:v2"
+PLAINTEXT_PREFIX = "denbrowser-attest:v3"
+KDF_INFO = b"denbrowser-attest:v3 aes-256-gcm key"   # attest.rs::KDF_INFO
 MAX_TS_DRIFT_SECS = 30           # attest.rs::MAX_TS_DRIFT_SECS
 NONCE_LEN = 16                   # attest.rs::NONCE_LEN
 
@@ -109,9 +150,9 @@ ATTACK_CATEGORIES = {
     "pivot":       "path bound in plaintext   (AttestError::PlaintextMismatch)",
     "method":      "method bound in plaintext (AttestError::PlaintextMismatch)",
     "tamper":      "body hash (phase 2)       (AttestError::BodyHashMismatch)",
-    "wrongkey":    "ECDH/GCM auth             (AttestError::DecryptFailed)",
+    "wrongkey":    "ML-KEM/GCM auth           (AttestError::DecryptFailed)",
     "badnonce":    "nonce length check        (AttestError::InvalidNonce)",
-    "garbage":     "token decode / EC point   (AttestError::InvalidToken)",
+    "garbage":     "token decode / length     (AttestError::InvalidToken)",
 }
 REJECT = "noheaders"  # ordinary non-DenBrowser traffic → missing-headers 403
 
@@ -171,8 +212,8 @@ class Config:
 
 
 # ── Token / header construction (mirrors DenBrowserAttest.cpp AddAttestHeaders)
-def _sha256_hex(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def _sha384_hex(data: bytes) -> str:
+    return hashlib.sha384(data).hexdigest()
 
 
 def _fresh_nonce_b64() -> str:
@@ -184,29 +225,26 @@ def _now_ts() -> str:
 
 
 def make_headers(pub_key, *, nonce_b64, ts, host, method, path, body) -> dict:
-    """Produce the three X-DenBrowser-* headers for a v2 token.
+    """Produce the three X-DenBrowser-* headers for a v3 token.
 
-    `pub_key` is the EC public key the token is encrypted *to*.  Passing the
-    real proxy public key yields a token the proxy can decrypt; passing an
-    attacker-controlled key (see the `wrongkey` generator) yields a token whose
-    ECDH shared secret is wrong, so AES-GCM authentication fails at the proxy.
+    `pub_key` is the ML-KEM-1024 public key the token is encrypted *to*.
+    Passing the real proxy public key yields a token the proxy can decrypt;
+    passing an attacker-controlled key (see the `wrongkey` generator) yields a
+    token the proxy decapsulates to a different shared secret, so AES-GCM
+    authentication fails there.
     """
     body = body or b""
     plaintext = (
         f"{PLAINTEXT_PREFIX}\n"
-        f"{nonce_b64}\n{ts}\n{host}\n{method}\n{path}\n{_sha256_hex(body)}"
+        f"{nonce_b64}\n{ts}\n{host}\n{method}\n{path}\n{_sha384_hex(body)}"
     ).encode()
 
-    ephem_priv = generate_private_key(SECP256R1())
-    shared = ephem_priv.exchange(ECDH(), pub_key)
-    aes_key = X963KDF(algorithm=hashes.SHA256(), length=16, sharedinfo=None).derive(shared)
+    shared, kem_ct = pub_key.encapsulate()
+    aes_key = HKDF(algorithm=hashes.SHA384(), length=32, salt=None,
+                   info=KDF_INFO).derive(shared)
     iv = os.urandom(12)
     ct_tag = AESGCM(aes_key).encrypt(iv, plaintext, None)
-    ephem_pub_bytes = ephem_priv.public_key().public_bytes(
-        serialization.Encoding.X962,
-        serialization.PublicFormat.UncompressedPoint,
-    )
-    token = base64.b64encode(ephem_pub_bytes + iv + ct_tag).decode()
+    token = base64.b64encode(kem_ct + iv + ct_tag).decode()
     return {
         "X-DenBrowser-Ts":    ts,
         "X-DenBrowser-Nonce": nonce_b64,
@@ -269,17 +307,17 @@ def _spec_tamper(cfg: Config) -> RequestSpec:
     return RequestSpec("POST", "/echo", b"tampered-body", headers, 403, "tamper")
 
 
-# A throwaway keypair standing in for an attacker who does NOT have the proxy
-# private key.  ECDH against this instead of the real proxy public key yields a
-# shared secret the proxy cannot reproduce, so GCM auth fails.
-_WRONG_KEY = generate_private_key(SECP256R1()).public_key()
+@functools.lru_cache(maxsize=1)
+def _wrong_key() -> MLKEM1024PublicKey:
+    # Generated lazily so --help works on unsupported backends.
+    return MLKEM1024PrivateKey.generate().public_key()
 
 
 def _spec_wrongkey(cfg: Config) -> RequestSpec:
     """Well-formed token encrypted to the wrong key → DecryptFailed 403."""
     ts = _now_ts()
     nonce = _fresh_nonce_b64()
-    headers = make_headers(_WRONG_KEY, nonce_b64=nonce, ts=ts, host=cfg.host,
+    headers = make_headers(_wrong_key(), nonce_b64=nonce, ts=ts, host=cfg.host,
                            method="GET", path=cfg.path, body=b"")
     return RequestSpec("GET", cfg.path, None, headers, 403, "wrongkey")
 
@@ -298,7 +336,8 @@ def _spec_badnonce(cfg: Config) -> RequestSpec:
 
 
 def _spec_garbage(cfg: Config) -> RequestSpec:
-    """Random bytes where the token should be → InvalidToken/decode 403."""
+    """Random bytes where the token should be, far shorter than any real
+    token → InvalidToken 403."""
     ts = _now_ts()
     nonce = _fresh_nonce_b64()
     headers = {
@@ -335,6 +374,7 @@ _TEMPLATE_BUILDERS = {
 # rejection stays a NonceReplay rather than a TimestampDrift.
 class ReplayGen:
     KEEP = 4
+    RETRY_BACKOFF_SECS = 1.0
 
     def __init__(self, cfg: Config, session_factory):
         self.cfg = cfg
@@ -342,18 +382,19 @@ class ReplayGen:
         self._lock = threading.Lock()
         self._entries: deque = deque()   # (headers, monotonic_created)
         self._priming = False
+        self._next_retry_at = 0.0
 
     def _prime_one(self) -> Optional[dict]:
         """Send one valid GET so the proxy commits its nonce; return headers."""
         spec = _spec_valid(self.cfg)
-        sess = self._session_factory()
         try:
-            r = sess.request(
-                spec.method, self.cfg.url + spec.path, data=spec.body,
-                headers={**spec.headers, **self.cfg.base_headers()},
-                timeout=self.cfg.timeout, verify=self.cfg.verify,
-                cert=self.cfg.client_cert,
-            )
+            with self._session_factory() as sess:
+                r = sess.request(
+                    spec.method, self.cfg.url + spec.path, data=spec.body,
+                    headers={**spec.headers, **self.cfg.base_headers()},
+                    timeout=self.cfg.timeout, verify=self.cfg.verify,
+                    cert=self.cfg.client_cert,
+                )
         except requests.RequestException:
             return None
         # 200 = committed and good to replay.  429 (rate limited before
@@ -375,31 +416,44 @@ class ReplayGen:
         headers = None
         need_refresh = False
         with self._lock:
+            while self._entries and now - self._entries[0][1] >= MAX_TS_DRIFT_SECS:
+                self._entries.popleft()
             if self._entries:
                 headers, created = self._entries[-1]
-                if now - created > TEMPLATE_REFRESH_SECS and not self._priming:
+                if (
+                    now - created > TEMPLATE_REFRESH_SECS
+                    and not self._priming
+                    and now >= self._next_retry_at
+                ):
                     self._priming = True
                     need_refresh = True
-            elif not self._priming:
+            elif not self._priming and now >= self._next_retry_at:
                 self._priming = True
                 need_refresh = True
 
         if need_refresh:
+            fresh = None
             try:
                 fresh = self._prime_one()
             finally:
+                done_at = time.monotonic()
                 with self._lock:
+                    while self._entries and done_at - self._entries[0][1] >= MAX_TS_DRIFT_SECS:
+                        self._entries.popleft()
                     if fresh:
-                        self._entries.append((fresh, time.monotonic()))
+                        self._entries.append((fresh, done_at))
+                        self._next_retry_at = 0.0
                         while len(self._entries) > self.KEEP:
                             self._entries.popleft()
+                    else:
+                        self._next_retry_at = done_at + self.RETRY_BACKOFF_SECS
                     if self._entries:
                         headers = self._entries[-1][0]
                     self._priming = False
 
         if headers is None:
-            # Pool momentarily empty (another thread is priming); fall back to a
-            # fresh valid request this once rather than block.
+            # Pool momentarily empty (another thread is priming or backing off);
+            # fall back to a fresh valid request this once rather than block.
             return _spec_valid(self.cfg)
         return RequestSpec("GET", self.cfg.path, None, headers, 403, "replay")
 
@@ -682,7 +736,7 @@ def calibrate(cfg: Config, gen: Generator, seconds: float = 2.0):
     end = time.monotonic() + seconds
     n = 0
     while time.monotonic() < end:
-        gen.build(VALID)   # valid tokens are the expensive path (fresh ECDH+GCM)
+        gen.build(VALID)   # valid tokens are the expensive path (fresh KEM+GCM)
         n += 1
     rate = n / seconds
     print(f"  client can mint ~{rate:,.0f} valid tokens/s single-threaded.")
@@ -727,7 +781,7 @@ def parse_args(argv):
                    help="request path for valid/replay traffic (default: %(default)s)")
     p.add_argument("--public-key", default=os.environ.get("PUBLIC_KEY_PATH",
                    "build/proxy-public.pem"),
-                   help="proxy EC public key PEM (default: %(default)s)")
+                   help="proxy ML-KEM-1024 public key PEM (default: %(default)s)")
     p.add_argument("--cert", default=os.environ.get("DENBROWSER_TLS_CERT",
                    "build/proxy-tls.crt"),
                    help="CA/cert bundle to verify the proxy TLS cert")
@@ -794,7 +848,14 @@ class Thresholds:
 
 def load_public_key(path):
     with open(path, "rb") as f:
-        return serialization.load_pem_public_key(f.read())
+        key = serialization.load_pem_public_key(f.read())
+    if not isinstance(key, MLKEM1024PublicKey):
+        sys.stderr.write(
+            f"ERROR: {path} is not an ML-KEM-1024 public key "
+            f"({type(key).__name__}).\n"
+            "Regenerate the attestation key with scripts/gen-attest-key.sh --force.\n")
+        sys.exit(2)
+    return key
 
 
 def resolve_verify(args):
@@ -847,12 +908,26 @@ def main(argv=None):
     if args.seed is not None:
         random.seed(args.seed)
 
+    if ssl.OPENSSL_VERSION_INFO[:2] < MIN_OPENSSL:
+        sys.stderr.write(
+            f"ERROR: this Python's ssl module is built on {ssl.OPENSSL_VERSION}.\n"
+            "The proxy accepts only an ML-KEM-1024 TLS key exchange, which needs "
+            "OpenSSL 3.5 or later.\n")
+        return 2
+
     if not os.path.exists(args.public_key):
         sys.stderr.write(
             f"ERROR: public key not found at {args.public_key}\n"
             "Run scripts/gen-attest-key.sh first, or pass --public-key.\n")
         return 2
-    pub_key = load_public_key(args.public_key)
+    try:
+        pub_key = load_public_key(args.public_key)
+    except UnsupportedAlgorithm as exc:
+        sys.stderr.write(
+            f"ERROR: ML-KEM-1024 is not supported by this cryptography/OpenSSL build: {exc}\n"
+            'Install cryptography>=48 linked against OpenSSL 3.5+.\n'
+        )
+        return 2
 
     cfg = Config(
         url=args.url.rstrip("/"),
@@ -867,9 +942,23 @@ def main(argv=None):
     thresholds = Thresholds(args.max_error_rate, args.max_p99_ms, args.valid_fail_rate)
     weights = weights_for_mode(args.mode, None)
 
+    mlkem_categories = {VALID, "replay", "stale", "pivot", "method", "tamper", "wrongkey", "badnonce"}
+    try:
+        if args.calibrate or any(cat in mlkem_categories for cat in weights):
+            pub_key.encapsulate()
+        if "wrongkey" in weights:
+            _wrong_key()
+    except UnsupportedAlgorithm as exc:
+        sys.stderr.write(
+            f"ERROR: ML-KEM-1024 is not supported by this cryptography/OpenSSL build: {exc}\n"
+            'Install cryptography>=48 linked against OpenSSL 3.5+.\n'
+        )
+        return 2
+
     print(f"DenBrowser proxy stress test")
     print(f"  target      : {cfg.url}   (Host: {cfg.host})")
     print(f"  public key  : {args.public_key}")
+    print(f"  OPENSSL_CONF: {os.environ.get('OPENSSL_CONF', '(unset)')}")
     print(f"  TLS verify  : {cfg.verify!r}")
     print(f"  client cert : {cfg.client_cert[0] if cfg.client_cert else '(none)'}")
     print(f"  machine cert: {args.machine_cert if cfg.machine_cert else '(none)'}")

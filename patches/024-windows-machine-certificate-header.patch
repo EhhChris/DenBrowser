@@ -48,26 +48,26 @@ file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 
 diff --git a/netwerk/base/DenBrowserAttest.cpp b/netwerk/base/DenBrowserAttest.cpp
-index b93111abbab1..a51dc471c9cf 100644
+index fc65a53c864f..dbe93e3ace41 100644
 --- a/netwerk/base/DenBrowserAttest.cpp
 +++ b/netwerk/base/DenBrowserAttest.cpp
-@@ -4,11 +4,14 @@
- 
- // DenBrowser per-request ECIES attestation header injector — v2 protocol.
+@@ -5,11 +5,14 @@
+ // DenBrowser per-request attestation header injector — v3 protocol
+ // (ML-KEM-1024 key encapsulation, HKDF-SHA-384, AES-256-GCM).
  //
--// Adds three HTTP headers to every outbound HTTP/HTTPS request:
-+// Adds attestation headers to outbound HTTP/HTTPS requests and, on Windows,
+-// Adds three HTTP headers to outbound HTTPS requests:
++// Adds attestation headers to outbound HTTPS requests and, on Windows,
 +// attaches the workstation certificate selected from the Windows certificate
 +// store:
  //
  //   X-DenBrowser-Ts:    current Unix timestamp (seconds, decimal string).
  //   X-DenBrowser-Nonce: base64( 16 random bytes ), fresh per request.
- //   X-DenBrowser-Token: base64( ephem_pub(65) || IV(12) || AES-128-GCM-ct ).
+ //   X-DenBrowser-Token: base64( kem_ct(1568) || IV(12) || AES-256-GCM-ct ).
 +//   X-DenBrowser-Machine-Cert: base64( machine certificate DER ).
  //
  // The ciphertext decrypts to a canonical plaintext that binds the request
  // to its method, host, path, and body hash:
-@@ -48,14 +51,21 @@
+@@ -53,6 +56,7 @@
  #include "nsIURI.h"
  #include "nsStreamUtils.h"
  #include "nsString.h"
@@ -75,9 +75,10 @@ index b93111abbab1..a51dc471c9cf 100644
  #include "pk11pub.h"
  #include "prtime.h"
  #include "ScopedNSSTypes.h"
- #include "secasn1.h"
- #include "secitem.h"
+@@ -61,8 +65,14 @@
  
+ #include <algorithm>
+ #include <cstdint>
 +#ifdef XP_WIN
 +#  include <windows.h>
 +#  include <wincrypt.h>
@@ -89,7 +90,7 @@ index b93111abbab1..a51dc471c9cf 100644
  
  namespace denbrowser {
  
-@@ -240,6 +250,218 @@ static SECKEYPublicKey* GetProxyPublicKey(int32_t aIndex) {
+@@ -264,6 +274,218 @@ static SECKEYPublicKey* GetProxyPublicKey(int32_t aIndex) {
    return sProxyPubKeys[aIndex];
  }
  
@@ -306,22 +307,18 @@ index b93111abbab1..a51dc471c9cf 100644
 +#endif  // XP_WIN
 +
  // ── Body hashing ──────────────────────────────────────────────────────────────
- // Returns lowercase hex SHA-256 of the request body.  Clones the upload stream
+ // Returns lowercase hex SHA-384 of the request body.  Clones the upload stream
  // so the original is left untouched and the actual upload sends the same bytes
-@@ -330,6 +552,12 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
-                           uint64_t aUploadLength) {
-   MOZ_ASSERT(aURI);
- 
-+  // Reserve this header for the browser. Clearing it before host selection
-+  // prevents page content from spoofing it and prevents an internally added
-+  // certificate from surviving a redirect to an unconfigured host.
+@@ -369,6 +591,8 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
+       mozilla::net::nsHttp::ResolveAtom("X-DenBrowser-Nonce"_ns));
+   (void)aHead.ClearHeader(
+       mozilla::net::nsHttp::ResolveAtom("X-DenBrowser-Token"_ns));
 +  (void)aHead.ClearHeader(
 +      mozilla::net::nsHttp::ResolveAtom("X-DenBrowser-Machine-Cert"_ns));
-+
-   // Import the configured keys (once per process) before anything else, so an
-   // unconfigured build logs that attestation is off even though the host
-   // lookup below can never match.
-@@ -517,6 +745,14 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
+ 
+   if (!kDenProxies[0].mName) {
+     static bool sWarnedUnconfigured = false;
+@@ -600,6 +824,14 @@ nsresult AddAttestHeaders(mozilla::net::nsHttpRequestHead& aHead, nsIURI* aURI,
    (void)aHead.SetHeader("X-DenBrowser-Nonce"_ns, nonceB64, false);
    (void)aHead.SetHeader("X-DenBrowser-Token"_ns, tokenB64, false);
  
@@ -337,7 +334,7 @@ index b93111abbab1..a51dc471c9cf 100644
  }
  
 diff --git a/netwerk/base/DenBrowserAttest.h b/netwerk/base/DenBrowserAttest.h
-index 8e4d82302b7c..d016555e3095 100644
+index 47706c95dc47..7f20c1736fd5 100644
 --- a/netwerk/base/DenBrowserAttest.h
 +++ b/netwerk/base/DenBrowserAttest.h
 @@ -18,9 +18,10 @@ class nsHttpRequestHead;
@@ -345,16 +342,16 @@ index 8e4d82302b7c..d016555e3095 100644
  
  /**
 - * AddAttestHeaders — inject X-DenBrowser-Ts, X-DenBrowser-Nonce, and X-DenBrowser-Token
-- * into aHead for an outbound HTTP/HTTPS request bound for a configured
+- * into aHead for an outbound HTTPS request bound for a configured
 - * attestation proxy.
 + * AddAttestHeaders — inject X-DenBrowser-Ts, X-DenBrowser-Nonce,
 + * X-DenBrowser-Token, and (on Windows when available)
-+ * X-DenBrowser-Machine-Cert into aHead for an outbound HTTP/HTTPS request
++ * X-DenBrowser-Machine-Cert into aHead for an outbound HTTPS request
 + * bound for a configured attestation proxy.
   *
   * Called from nsHttpChannel::SetupChannelForTransaction().  The token is an
-  * ECIES-encrypted payload that decrypts (using the matching private key held
-@@ -54,7 +55,17 @@ namespace denbrowser {
+  * encrypted payload that decrypts (using the matching private key held
+@@ -55,7 +56,17 @@ namespace denbrowser {
   *
   * Behaviour when not configured:
   *   With an empty proxy table this function is a silent no-op.  No request is

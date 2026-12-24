@@ -131,14 +131,14 @@ attestation failure exactly when its stage starts with `attestation_`.
 | `timestamp_out_of_window` | `attestation_token` | medium | 403 | Workstation clock more than 30 s off; or, when the nonce is committed, the body and the checks before forwarding took more than 60 s beyond that window. The `message` says which; `attestation.body_binding` and `attestation.key` are set only in the second case. |
 | `nonce_invalid` | `attestation_token` | high | 403 | Nonce not 16 bytes of base64. |
 | `nonce_replay` | `attestation_token` | high | 403 | Nonce reused: a replayed request, or a network-stack resend after a dropped connection. |
-| `token_malformed` | `attestation_token` | high | 403 | Token not base64, too short, or bad EC point. |
+| `token_malformed` | `attestation_token` | high | 403 | Token not base64 or too short. |
 | `token_decrypt_failed` | `attestation_token` | high | 403 | Forged, corrupted, or built for another proxy's key. |
 | `token_request_mismatch` | `attestation_token` | **critical** | 403 | Token commits to a different method/host/path. |
 | `body_too_large` | `attestation_body` | medium | 413 | Bound body over 64 KiB. |
 | `body_hash_mismatch` | `attestation_body` | **critical** | 403 | Body altered after it was attested. |
 | `body_read_failed` | `downstream` | low | 400 | Client didn't deliver the body. |
 | `request_malformed` | `downstream` | high | 400 | pingora refused the request after attestation passed: a `Connection` header nominating `Host` or `X-Forwarded-*`, a non-token, or ten or more names. |
-| `upstream_error` | `upstream` | medium | 502 | Upstream unreachable or failed mid-exchange. |
+| `upstream_error` | `upstream` | medium | 502 | Upstream unreachable or failed mid-exchange. The message names the error; `UpstreamTlsProfile` means the upstream's TLS connection fell outside `[proxy].upstream_tls_profile` and nothing was sent to it. |
 | `downstream_error` | `downstream` | low | — | Client disconnected mid-exchange. |
 | `internal_error` | `internal` | medium | 500 | Proxy failure; pingora logs detail as a `system` line. |
 

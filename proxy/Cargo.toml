@@ -1,6 +1,6 @@
 [package]
 name = "denbrowser-proxy"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 
 [[bin]]
@@ -22,24 +22,18 @@ toml    = "0.8"
 globset = "0.4"
 ipnet   = "2"
 
-p256    = { version = "0.13", features = ["ecdh"] }
-aes-gcm = "0.10"
-sha2    = "0.10"
+# Used for the attestation crypto, and for `stack`, which `pingora-openssl` does
+# not re-export. Needs 0.10.79 or later for `KeyType`, `PKeyRef::is_a` and
+# `private_key_from_seed`. `vendored` builds OpenSSL from source and links it
+# statically, so its security fixes arrive only by updating `openssl-src` in
+# Cargo.lock. `build.rs` checks that it is 3.5 or later.
+openssl = { version = "0.10.79", features = ["vendored"] }
 
-# Machine-identity certificate verification.  `openssl` is a *direct* dependency
-# rather than only pingora's re-export because `pingora-openssl` re-exports
-# `dh, error, hash, nid, pkey, ssl, x509` and not `stack`, which
-# `X509StoreContextRef::init` needs for its `cert_chain` argument.  Cargo unifies
-# this with the version pingora already pins, so `openssl::x509::X509` and
-# `pingora_core::tls::x509::X509` are the same type.
-#
-# No features are requested here, and none are needed: `pingora-openssl` asks
-# for `openssl/vendored`, Cargo unions features across the graph, and there is
-# exactly one `openssl-sys` in it.  So libssl is always built from source (the
-# `openssl-src` crate pinned in Cargo.lock) and linked statically — the binary
-# links no system libssl, and OpenSSL security fixes reach it only by bumping
-# `openssl-src` in Cargo.lock and rebuilding, never via the image's packages.
-openssl = "0.10"
+# `kem.rs` calls OpenSSL's KEM functions through `openssl-sys`, and needs
+# `foreign-types` to get at the raw `EVP_PKEY_CTX`.
+openssl-sys   = "0.9.115"
+foreign-types = "0.3"
+zeroize       = "1"
 
 # `tokio::net::lookup_host` for the machine-identity forward-DNS check, plus
 # `sync` and `time` for the health endpoint's concurrency cap and overall
@@ -71,7 +65,6 @@ serde_json = "1"
 time       = "0.3"
 
 [dev-dependencies]
-rand_core = { version = "0.6", features = ["getrandom"] }
 tempfile  = "3"
 # `#[tokio::test]` for DNS cache and upstream TLS tests, with bounded handshake
 # timeouts. Named explicitly rather than relying on pingora's tokio features

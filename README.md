@@ -32,6 +32,9 @@ context that they usually carry across point releases unmodified.
   `config/mozconfig`; adjust there if you're tight on disk.
 - ~20 GB free disk space for the source + build artifacts (plus up to 50 GB
   for the sccache cache, separately configurable)
+- OpenSSL 3.5 or later to generate the attestation proxy's keys and run its test
+  tools. `scripts/gen-attest-key.sh` can use Python's `cryptography` package,
+  version 48 or later, instead.
 
 ## Quick start
 
@@ -74,7 +77,10 @@ DenBrowser/
 │   ├── audit/                  # JSON log schema (mapping) + an example of every audit event
 │   └── src/
 │       ├── main.rs             # Pingora-based attestation proxy entrypoint
-│       ├── attest.rs           # ECIES verification + replay cache
+│       ├── attest.rs           # Token verification (ML-KEM-1024, HKDF-SHA-384, AES-256-GCM) + replay cache
+│       ├── kem.rs              # ML-KEM-1024 decapsulation through OpenSSL
+│       ├── listener_tls.rs     # Listener TLS profile (TLS 1.3, AES-256-GCM, ML-KEM-1024)
+│       ├── upstream_tls.rs     # Upstream TLS: trust, client certificate, cnsa2 / cnsa1 / legacy profile
 │       ├── audit.rs            # Structured JSON audit records, reasons, severities
 │       ├── health.rs           # Dedicated plain-HTTP health-check listener
 │       ├── logging.rs          # Log subscriber setup + JSON line formatter
@@ -86,7 +92,7 @@ DenBrowser/
 └── scripts/
     ├── fetch-esr.sh            # Download + verify latest Firefox ESR source
     ├── apply-patches.sh        # Apply patches with dry-run validation
-    ├── gen-attest-key.sh       # Generate a proxy's ECDSA P-256 attestation keypair
+    ├── gen-attest-key.sh       # Generate a proxy's ML-KEM-1024 attestation keypair
     ├── gen-proxy-tls.sh        # Generate a proxy's TLS cert + report its SPKI pin
     ├── gen-user-cert.sh        # Generate mTLS user (browser client) cert + CA
     ├── gen-machine-cert.sh     # Generate machine (workstation) cert + CA
@@ -136,7 +142,8 @@ lives.
 | Branding | 009 | — | — |
 | Telemetry / diagnostics / remote rollouts | 010 | `DisableTelemetry`, `DisableFirefoxStudies`, `DisableRemoteImprovements`, `DisableFeedbackCommands` | `datareporting.policy.dataSubmissionEnabled`, `datareporting.healthreport.uploadEnabled`, `toolkit.telemetry.enabled`, `toolkit.telemetry.unified`, `app.normandy.enabled`, `app.shield.optoutstudies.enabled`, `nimbus.rollouts.enabled` |
 | Extensions (loading + install) | 011 | `ExtensionSettings: {* blocked}`, `DisableSystemAddonUpdate` | `xpinstall.enabled` |
-| Proxy TLS SPKI pinning | 012 | — | — |
+| Proxy TLS SPKI pinning | 012 | — | `network.http.http3.enable` (the pin is not checked on HTTP/3 connections, so HTTP/3 is off) |
+| CNSA 2.0 TLS to proxy hosts (TLS 1.3, `TLS_AES_256_GCM_SHA384`, `SecP384r1MLKEM1024`) | 027 | — | — |
 | Sync / Firefox Accounts | 013 | `DisableFirefoxAccounts` | `identity.fxaccounts.enabled` (covered by policy) |
 | Site whitelist / blacklist | 014 | — | — |
 | Argv + env-var stripping | 015 | — | — |
@@ -174,7 +181,7 @@ compile-time switches and the baked-in bookmarks:
   (patch 014).
 - `site_blacklist` — used only when whitelist is empty.
 - `proxies` — the attestation proxies this build talks to, one entry per
-  partner application (patches 006 + 012).  See
+  partner application (patches 006, 012, 024, and 027).  See
   [Attestation proxies](#attestation-proxies-site-configjson) below.
 - `bookmarks` — curated shortcuts shown as tiles on the custom new-tab and home
   page (patch 018; the home button and startup page are pointed at
@@ -203,16 +210,50 @@ compile-time switches and the baked-in bookmarks:
   JPEG, GIF, WebP, ICO and SVG (detected from the file content), up to 256 KiB
   each; the image is embedded in the page as a `data:` URI.
 
+### Cryptographic profile (CNSA 2.0)
+
+The browser and its proxies use the CNSA 2.0 algorithms with each other:
+ML-KEM-1024 for key exchange, AES-256 for encryption and SHA-384 for hashing.
+There is no fallback. Earlier builds used P-256, AES-128 and SHA-256, so a
+browser and a proxy from different sides of that change can't talk to each other.
+
+| Where | What is used |
+|---|---|
+| Attestation token (patch 006, `proxy/src/attest.rs`) | ML-KEM-1024, HKDF-SHA-384 and AES-256-GCM, with a SHA-384 hash of the request body |
+| Proxy TLS pin (patch 012) | SHA-384 of the certificate's SubjectPublicKeyInfo |
+| Browser to proxy (patch 027) | TLS 1.3, `TLS_AES_256_GCM_SHA384`, and `SecP384r1MLKEM1024` (ML-KEM-1024 combined with ECDH P-384) |
+| Proxy listener (`proxy/src/listener_tls.rs`) | The same, plus the `MLKEM1024` group. Handshakes are signed with SHA-384, and there are no session tickets. |
+| Proxy to upstream (`upstream_tls_profile`) | By default, the same TLS version, cipher suite and groups as the listener |
+| Certificates from `scripts/gen-*.sh` | RSA-4096 keys, signed with SHA-384 |
+
+Some things to know:
+
+- Sites that aren't behind a proxy use stock Firefox TLS.
+- HTTP/3 is locked off (`network.http.http3.enable`). The proxy doesn't serve it,
+  and the browser doesn't check the TLS pin on HTTP/3 connections.
+- Your CA decides how certificates are signed. One with an RSA-2048 key or a
+  SHA-256 signature still passes chain verification.
+- RSA and ECDSA P-384 keys work without extra settings. P-256 and P-521 keys need
+  `tls_signature_algorithms` changed (see **Listener TLS** below). DenBrowser
+  can't use any other kind of key.
+- Anything else that connects to a proxy has to offer one of its groups. OpenSSL
+  has them from 3.5 but doesn't offer them by default; with curl, pass
+  `--curves SecP384r1MLKEM1024`. This affects the test tools, bypass clients and
+  TLS monitoring probes. Under `cnsa2`, the upstream needs one of the groups too.
+
 ### Attestation proxies (`site-config.json`)
 
 A deployment normally fronts several partner applications, each behind its
 **own** attestation proxy with its own attestation keypair and TLS cert — no
 partner should be able to verify another partner's tokens.  The `proxies`
 array is the build-time map from *domains* to *the proxy that fronts them*,
-and it drives both compile-time proxy features at once:
+and it sets four things for those domains:
 
-- the attestation public key used to encrypt a request's token (patch 006), and
-- the TLS SPKI pin enforced when connecting to those domains (patch 012).
+- the public key that request tokens are encrypted to (patch 006),
+- the TLS pin, and a block on sharing HTTP/2 connections with other hosts
+  (patch 012),
+- whether the Windows machine certificate is sent (patch 024), and
+- the TLS settings in the table above (patch 027).
 
 ```json
 "proxies": [
@@ -239,11 +280,12 @@ and it drives both compile-time proxy features at once:
 - `attest_key` — the proxy's attestation public key in DER
   (`scripts/gen-attest-key.sh --name <name>`).  A bare filename is read from
   `build/`; a path is taken relative to the repo root.
-- `tls_cert` / `tls_spki_sha256` — the TLS pin, given either as a cert file the
+- `tls_cert` / `tls_spki_sha384` — the TLS pin, given either as a cert file the
   build hashes for you (`scripts/gen-proxy-tls.sh --name <name>`) or as the
-  32-byte sha256 itself in hex or base64, for production hosts whose cert never
+  48-byte sha384 itself in hex or base64, for production hosts whose cert never
   lands on the build machine.  Set at most one.  An entry with neither is still
-  attested but **not pinned** (the build warns).
+  attested but **not pinned** (the build warns).  The build stops on the older
+  `tls_spki_sha256` key and on an `attest_key` that is not ML-KEM-1024.
 
 Setting up one partner end-to-end:
 
@@ -343,6 +385,81 @@ tls_key = "/etc/denbrowser/partner-a-tls.key"
 `listen` and `upstream` use `host:port` form. The upstream connection is TLS;
 `tls_cert` and `tls_key` are the PEM identity presented to the browser, and that
 certificate's SPKI must match the pin compiled into DenBrowser for this proxy.
+
+**Listener TLS.** The listener accepts TLS 1.3 with `TLS_AES_256_GCM_SHA384` and
+an ML-KEM-1024 key exchange (`SecP384r1MLKEM1024`, which DenBrowser uses, or
+`MLKEM1024`). No setting relaxes this, so stock browsers and clients built on
+OpenSSL older than 3.5 can't connect.
+
+What you may have to change is the list of signature algorithms, which depends on
+the keys in your certificates. RSA and ECDSA P-384 keys work with the default
+list. If `tls_cert` or your users' `[mtls]` certificates have ECDSA P-256 or P-521
+keys, set `tls_signature_algorithms` to every algorithm you want to allow. It is
+an OpenSSL signature-algorithm list and replaces the default:
+
+```toml
+[proxy]
+# The default list, with ECDSA P-256 added.
+tls_signature_algorithms = "mldsa87:ecdsa_secp384r1_sha384:rsa_pss_pss_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:ecdsa_secp256r1_sha256"
+```
+
+The proxy won't start if its own key can't sign with anything on the list. It also
+won't start with an ML-DSA, Ed25519, Ed448 or RSA-PSS-only key in `tls_cert`,
+because DenBrowser can't verify those. `[mtls]` clients other than DenBrowser can
+use them if the list allows it.
+
+The list is about signatures made during the handshake, not the CA's signature on
+a certificate. A few clients, such as Java and Windows Schannel, apply it to both
+and won't send a certificate whose CA signature isn't on the list.
+
+**Threads.** `threads` sets how many threads handle requests, and
+`handshake_threads` sets how many handle TLS handshakes. Each can be from 1 to 256
+and defaults to 1. They are separate so that a burst of new connections doesn't
+slow down people who are already connected.
+
+```toml
+[proxy]
+threads = 1
+handshake_threads = 3
+```
+
+Handshakes use the most CPU, so raise `handshake_threads` first, up to the number
+of CPU cores. Handshakes are also faster with an ECDSA P-384 certificate than with
+the default RSA-4096 one.
+
+To handle more traffic, add threads instead of running several copies of a proxy.
+Each copy keeps its own record of used tokens and its own rate-limit counts, so a
+token used on one copy could be used again on another for up to a minute.
+
+**Upstream TLS profile** (`upstream_tls_profile`) sets what the connection to the
+upstream has to negotiate:
+
+| Value | The upstream must negotiate |
+|---|---|
+| `cnsa2` (default) | TLS 1.3, `TLS_AES_256_GCM_SHA384`, key exchange `SecP384r1MLKEM1024` or `MLKEM1024` |
+| `cnsa1` | the above, or ECDH P-384 in place of ML-KEM. TLS 1.2 is accepted with `ECDHE-ECDSA-AES256-GCM-SHA384` or `ECDHE-RSA-AES256-GCM-SHA384`. |
+| `legacy` | whatever Pingora negotiates by default; nothing is checked |
+
+The proxy checks this before it sends any of the request. If the upstream falls
+short, the browser gets a `502`, the audit record says `UpstreamTlsProfile` and
+the log says what was negotiated. `cnsa1` and `legacy` also log a warning at every
+start.
+
+An OpenSSL-based upstream needs version 3.5 or later for `cnsa2`, and has to be
+told to offer the group. In nginx that is
+`ssl_ecdh_curve SecP384r1MLKEM1024:MLKEM1024;`, and
+`test/minimal-proxy-stack/nginx.conf` is a complete example.
+
+Pingora 0.9.1 causes three limitations:
+
+- The proxy uses HTTP/1.1 to the upstream under `cnsa2` and `cnsa1`. Over HTTP/2,
+  Pingora would reuse a connection the proxy had rejected.
+- The TLS version and cipher suite can only be checked after the handshake. With
+  `upstream_present_tls_cert` on, an upstream that picks a TLS 1.2 cipher suite
+  outside the profile sees the proxy's client certificate, unencrypted, before the
+  proxy hangs up.
+- No profile covers the algorithm the upstream signs with. Pingora asks for SHA-256
+  first, so an upstream that should use SHA-384 has to enforce that itself.
 
 Upstream certificate and hostname verification are enabled by default, using
 Pingora/OpenSSL's system CA trust store. To trust a private upstream CA, set
@@ -475,7 +592,7 @@ Restrict `[health].listen` at the network layer (for example, VPC/NLB security
 groups only, with no external load-balancer listener forwarding to it).
 
 **Attestation key** (`[attestation]`) is also required — it names
-this proxy's EC P-256 attestation private key, the private half of the public key
+this proxy's ML-KEM-1024 attestation private key, the private half of the public key
 baked into the browser build for it:
 
 ```toml
@@ -483,8 +600,9 @@ baked into the browser build for it:
 private_key = "/etc/denbrowser/partner-a-private.pem"
 ```
 
-Startup **aborts** if it is unset, unreadable, or not a parseable EC key, rather
-than bringing up a proxy that would reject every attested request.  Relative
+Startup **aborts** if it is unset, unreadable, or not an ML-KEM-1024 key (an EC
+P-256 key from an earlier build included), rather than bringing up a proxy that
+would reject every attested request.  Relative
 paths resolve against the proxy's working directory, as `client_ca` does.  There
 is no CLI flag and no default path: each partner's proxy process names its own
 key in its own config file, so one partner can never decrypt another's tokens,
@@ -504,7 +622,7 @@ previous_private_key = "/etc/denbrowser/partner-a-private-previous.pem"
 The proxy tries `private_key` first and falls back to `previous_private_key`; a
 client IP whose last accepted token used the previous key has that key tried
 first.  Unset or blank means a single key.  When set, startup aborts if the file
-is unreadable, not a parseable EC key, or the same key as `private_key`.  Each
+is unreadable, not an ML-KEM-1024 key, or the same key as `private_key`.  Each
 audit record's `attestation.key` (`current` or `previous`) says which key the
 token verified under, so the log shows when the previous build is no longer in
 use; remove the setting then to stop accepting it.  Keep a copy of the old
@@ -530,7 +648,8 @@ configure.  Attestation is protocol-agnostic: over HTTP/2 the host comes from
 differ from HTTP/1.1: an error response such as `403` resets only that stream
 instead of closing the connection, and Pingora's HTTP/2 server defaults apply,
 100 concurrent streams per connection and a 64 KiB request-header list, which
-the machine certificate header fits comfortably.  The HTTP/2 path is covered
+the attestation token (about 2.4 KB) and the machine certificate header fit
+comfortably.  The HTTP/2 path is covered
 by `test/attestation/test_roundtrip.py`, which drives it with `curl`.
 
 **Pingora 0.9.0 behaviour.**  The proxy inherits a few defaults from Pingora
@@ -568,7 +687,9 @@ touched, so floods are shed cheaply.
   pattern is throttled independently of the others and of the universal cap.
   `pattern` is a glob matched against `"{host}{path}"` (where `*` matches any run
   of characters, including `/`); rules are evaluated top-to-bottom, first match
-  wins.  Counting uses `pingora-limits`' sliding-window estimator.
+  wins.  Paths are case-sensitive.  The host is lowercased and loses any trailing
+  dot before matching, so write hostnames that way: `*.Example.com/*` does not
+  match `app.example.com/`.  Counting uses `pingora-limits`' sliding-window estimator.
 
   ```toml
   [rate_limiting]
@@ -593,7 +714,7 @@ none of the others:
 - **TLS SPKI pinning** (patch 012) authenticates the *proxy* to the browser
   (proxy → client); the browser pins the proxy's cert, defeating MITM even by a
   validly-CA-issued cert. mTLS is the opposite direction and does not replace it.
-- **Attestation** (ECIES headers) attempts to prove the request came from a
+- **Attestation** (encrypted token headers) attempts to prove the request came from a
   genuine DenBrowser build and binds it against replay/tampering — properties
   a client cert doesn't provide. mTLS proves *who* holds a key but not *what
   software* produced the request, so the two are complementary.
@@ -629,8 +750,11 @@ none of the others:
   handshake and cost a second, full handshake.  A resumed handshake does not
   re-verify the client certificate: the identity recorded for the connection is
   the one verified at the full handshake that created the session, and sessions
-  live for OpenSSL's default of two hours.  No 0-RTT data is accepted, and a
-  proxy restart invalidates every session.
+  live for OpenSSL's default of two hours.  The proxy keeps them in memory, up to
+  20,480 at a time, so a restart drops them all.  It doesn't issue session tickets,
+  because OpenSSL encrypts those with AES-256-CBC and HMAC-SHA-256.  A resumed
+  handshake still does a new ML-KEM-1024 key exchange, and no 0-RTT data is
+  accepted.
 
 **Machine identity** (`[machine_identity]`) records *which workstation* a
 request came from.  The browser sends its machine certificate as base64 DER in
@@ -926,15 +1050,15 @@ for navigation.
 | 003 | `restrict-clipboard` | Block clipboard read/write and drag-to-copy everywhere while retaining trusted internal tab transport for reordering; blocked drags complete Firefox's normal session cleanup, and native tab payloads contain no page URL. Includes an optional in-process clipboard for `clipboard_sites` and non-modal feedback for blocked user copy attempts. `paste` events are still dispatched so editors that handle pasting themselves keep working. |
 | 004 | `restrict-downloads` | Cancel every file-save path before persistence or picker state is created; own the shared, deduplicated four-second notification bar for blocked save, print, copy, and DevTools actions. |
 | 005 | `disable-printing` | Compile printing out with Firefox's real `--disable-printing` option and retain eight source-level enforcement layers for custom printing-enabled builds, with feedback before dialog, clone, service, or IPC initialization. |
-| 006 | `attest-requests` | Inject per-request ECIES attestation headers (v2: binds nonce + ts + host + method + path + body hash) into outbound HTTP/HTTPS requests for the Pingora proxy to verify.  Carries a build-time table of N proxies (domains → attestation key + TLS pin, generated from `site-config.json`'s `proxies`) and attests with the key of the proxy claiming the request's host; hosts no proxy claims are left untouched. |
+| 006 | `attest-requests` | Inject per-request attestation headers into outbound HTTPS requests for the Pingora proxy to verify: a token encrypted to the proxy's ML-KEM-1024 key (HKDF-SHA-384, AES-256-GCM) that binds nonce + ts + host + method + path + SHA-384 body hash.  Carries a build-time table of N proxies (domains → attestation key + TLS pin, generated from `site-config.json`'s `proxies`) and attests with the key of the proxy claiming the request's host; hosts no proxy claims are left untouched. |
 | 007 | `ramdisk-profile` | **Intentionally not implemented** (STUB).  The header documents why: PBM + locked disk-cache prefs + `SanitizeOnShutdown` already keep content off disk, and the residual swap/hibernation risk needs FDE on the host — see [Deployment requirements](#deployment-requirements). |
 | 008 | `disable-devtools` | Hardcode policy backstops, guard direct loader initialization, and turn blocked keyboard shortcuts into non-modal feedback before the full DevTools loader or toolbox starts. |
 | 009 | `denbrowser-branding` | DenBrowser branding directory (icons, brand strings, Windows installer assets, Visual Elements manifest). |
 | 010 | `disable-diagnostics` | Replace `TelemetryReportingPolicy.dataSubmissionEnabled` getter with `return false`; short-circuit `TelemetryController.setupTelemetry` to a no-op. |
 | 011 | `disable-extensions` | Filter addon install locations to `SCOPE_APPLICATION` only; throw on any `AddonInstall.install()` call regardless of state. |
-| 012 | `pin-proxy-tls` | Pin each attestation proxy's TLS SPKI (sha256) into the build — the pin column of patch 006's proxy table, so every partner proxy is pinned to its own cert; abort the handshake in `AuthCertificateHook` before any application data flows if the leaf cert doesn't match. |
+| 012 | `pin-proxy-tls` | Pin each attestation proxy's TLS SPKI (sha384) into the build — the pin column of patch 006's proxy table, so every partner proxy is pinned to its own cert; abort the handshake in `AuthCertificateHook` before any application data flows if the leaf cert doesn't match. Also stops Firefox from reusing an HTTP/2 connection for another hostname when either one is a proxy host. |
 | 013 | `disable-sync` | Hardcode `WeaveService.enabled` and `FXA_ENABLED` to `false`; remove the Sync preferences pane and Synced-Tabs sidebar entries from the UI. |
-| 014 | `site-filter` | Compile-time whitelist/blacklist enforcement in `nsDocShell::InternalLoad` for the navigation error page and `nsHttpChannel::AsyncOpen` for all HTTP(S) requests; localize the "blocked page" message. |
+| 014 | `site-filter` | Compile-time whitelist/blacklist enforcement in `nsDocShell::InternalLoad` for the navigation error page, `nsHttpChannel::AsyncOpen` for all HTTP(S) requests, and `WebSocketChannel::AsyncOpenNative` for `ws:`/`wss:` before their DNS lookup; localize the "blocked page" message. |
 | 015 | `strip-blocked-args` | Strip security-sensitive CLI flags (`--profile`, `--marionette`, `--remote-debugging-port`, `--screenshot`, `--headless`, `--safe-mode`, `--jsdebugger`, …) **and** environment variables (`MOZ_LOG`, `SSLKEYLOGFILE`, `MOZ_DISABLE_*_SANDBOX`, `MOZ_PROFILER_STARTUP*`, `MOZ_CRASHREPORTER*`, …) from the process before any Firefox code reads them.  Also unwraps registered `den:` links to the http(s) URL they carry (see [`den:` links](#opening-links-from-other-applications-den-links)).  Regenerate per-ESR via `scripts/gen-015-patch.sh`. |
 | 016 | `fixed-window-title` | Override `nsCocoaWindow::SetTitle` / Windows + GTK `nsWindow::SetTitle` to substitute the constant string `"DenBrowser"` for the page-supplied title — prevents page-title leakage through `CGWindowListCopyWindowInfo`, `EnumWindows`/`GetWindowTextW`, `_NET_WM_NAME`, etc. |
 | 017 | `compile-in-lockprefs` | Generate a C++ function (`SetupDenBrowserLockdown`) from `config/mozilla.cfg` and call it before default preference files are loaded. Locks every pref directly in `libxul`; production builds exclude AutoConfig and do not install its runtime files. Regenerate per-ESR (and on every `mozilla.cfg` edit) via `scripts/gen-017-patch.sh`. Skipped in `--dev` builds. |
@@ -946,5 +1070,6 @@ for navigation.
 | 024 | `windows-machine-certificate-header` | Read the current workstation certificate's public DER from the Windows managed/ordinary Personal stores, require its CN to match the local Windows hostname, and attach it as `X-DenBrowser-Machine-Cert` only on requests claimed by the attestation proxy table. Caller-supplied values are stripped to prevent spoofing and redirect leakage; no private key is opened. |
 | 025 | `protect-process-memory` | Give the main browser and Firefox-owned Windows children a protected creation-time DACL that denies ordinary same-user `PROCESS_VM_READ`, DACL rewrite, and owner rewrite opens while preserving Firefox broker IPC. Blocks Task Manager/ordinary external minidumps; custom handle duplication, creator handles, enabled debug privilege, and kernel access remain out of scope. Skipped in `--dev` builds, which skip 015 that it builds on. |
 | 026 | `restrict-remote-commands` | Hold command lines that reach a running browser through its remote window (`WM_COPYDATA`, which any same-user process can send) to the launcher's grammar: the binary alone or `-osint -url http(s)://…`, checked with patch 015's URL rules. Legacy v2 messages and every other flag (`-new-window`, `-chrome`, `-file`, …) are refused, and the sender's working directory is ignored. Synthetic input, UI Automation, and a same-user process impersonating the remote window remain out of scope. Skipped in `--dev` builds, which skip 015 that it builds on. |
+| 027 | `cnsa-tls-groups` | Allow only TLS 1.3, `TLS_AES_256_GCM_SHA384` and `SecP384r1MLKEM1024` on connections to proxy hosts, with none of Firefox's fallbacks to older TLS versions. Other hosts keep the Firefox defaults. Needs 006 and 012. |
 
 ---

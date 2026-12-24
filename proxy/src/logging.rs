@@ -35,9 +35,9 @@
 //!   can be lost at shutdown.  This is bounded, not solved.  The stderr mirror
 //!   is why fatal messages still reach the operator regardless.
 //! * **The writer is a thread, and threads do not survive `fork`.**  `main`
-//!   calls `Server::new(None)`, which leaves pingora's `daemon` flag false, so
-//!   nothing forks today.  If that ever changes, logging must be initialised
-//!   *after* the fork or the writer thread will vanish silently.
+//!   leaves pingora's `daemon` flag false, so nothing forks today.  If that
+//!   ever changes, logging must be initialised *after* the fork or the writer
+//!   thread will vanish silently.
 //! * **Backpressure over loss.**  The writer is built with `lossy(false)`: when
 //!   the buffer fills, the logging call blocks instead of discarding the record.
 //!   For an audit log a stalled request is preferable to a hole in the trail.
