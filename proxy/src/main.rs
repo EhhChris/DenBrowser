@@ -9,12 +9,13 @@ use pingora_core::protocols::http::v2::server::{H2Options, default_h2_options};
 use pingora_core::protocols::Digest;
 use pingora_core::server::configuration::ServerConf;
 use pingora_core::server::Server;
+use pingora_core::services::listening::Service;
 use pingora_core::tls::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::Result;
 use pingora_http::RequestHeader;
 use openssl::hash::{Hasher, MessageDigest};
-use pingora_proxy::{http_proxy_service, ProxyHttp, Session};
+use pingora_proxy::{http_proxy_service, HttpProxy, ProxyHttp, Session};
 use tracing::{error, info, warn};
 
 mod attest;
@@ -62,8 +63,9 @@ const BOUND_BODY_MAX: usize = 64 * 1024;
 /// proxy, both per upload and per connection.
 ///
 /// The default of 64 KiB makes uploads slow on high-latency links.  The browser's
-/// own limit is `network.tcp.sendbuffer` in config/mozilla.cfg.
-const H2_WINDOW: u32 = 4 * 1024 * 1024;
+/// side is `network.tcp.sendbuffer` in config/mozilla.cfg, which leaves the size
+/// to the operating system.
+const H2_WINDOW: u32 = 8 * 1024 * 1024;
 
 fn h2_options() -> H2Options {
     let mut options = default_h2_options();
@@ -71,6 +73,18 @@ fn h2_options() -> H2Options {
         .initial_window_size(H2_WINDOW)
         .initial_connection_window_size(H2_WINDOW);
     options
+}
+
+/// The proxy service, with `h2_options` applied to the connections it accepts.
+fn proxy_service(
+    conf: &Arc<ServerConf>,
+    proxy: DenBrowserProxy,
+) -> Service<HttpProxy<DenBrowserProxy>> {
+    let mut svc = http_proxy_service(conf, proxy);
+    svc.app_logic_mut()
+        .expect("a new service has its app")
+        .h2_options = Some(h2_options());
+    svc
 }
 
 /// Request header carrying the workstation's machine certificate, base64 DER.
@@ -259,10 +273,10 @@ impl ProxyHttp for DenBrowserProxy {
     /// Unbound (large-upload) requests: the token carries no body hash, so there
     /// is nothing to verify or buffer.  We commit the nonce here and return
     /// without reading the body, letting pingora stream it straight to the
-    /// upstream (O(1) memory, no size cap).  Origin, replay, timestamp, and
-    /// method/host/path binding are still fully verified before the upstream is
-    /// contacted; only per-body integrity is intentionally skipped for these
-    /// uploads.
+    /// upstream (memory bounded by `H2_WINDOW`, no size cap).  Origin, replay,
+    /// timestamp, and method/host/path binding are still fully verified before
+    /// the upstream is contacted; only per-body integrity is intentionally
+    /// skipped for these uploads.
     ///
     /// Every exit records its decision in `ctx`; `logging` writes the audit line.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
@@ -883,10 +897,7 @@ fn main() {
     );
     server.bootstrap();
 
-    let mut svc = http_proxy_service(&server.configuration, proxy);
-    svc.app_logic_mut()
-        .expect("a new service has its app")
-        .h2_options = Some(h2_options());
+    let mut svc = proxy_service(&server.configuration, proxy);
 
     // TLS-only listener.  Browsers verify the SPKI of `tls_cert` matches
     // a pin baked into the build (the proxy table in DenBrowserAttest.cpp),
@@ -1178,9 +1189,11 @@ mod tests {
             hold_open: true,
         };
         let stream = L4Stream::from(VirtualSocketStream::new(Box::new(socket)));
+        // The options `proxy_service` installs, so this fails if they are missing.
+        let svc = proxy_service(&Arc::new(ServerConf::default()), test_proxy());
         let mut conn = pingora_core::protocols::http::v2::server::handshake(
             Box::new(stream),
-            Some(h2_options()),
+            svc.app_logic().unwrap().h2_options.clone(),
         )
         .await
         .unwrap();

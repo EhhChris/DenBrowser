@@ -248,9 +248,12 @@ single instance is overwhelmed" answer.
   rate.
   Request bodies are bounded too: a body whose hash is bound into the token is
   buffered in Pingora's 64 KiB retry buffer and anything larger is answered
-  `413`, while an *unbound* upload streams straight through without buffering.
-  Worst-case body memory is therefore concurrent bound uploads × 64 KiB. This
-  tool sends tiny bodies and does not exercise either path; the body boundary
-  cases live in `test/attestation/test_roundtrip.py`.
+  `413`, while an *unbound* upload streams through. If the upstream stops
+  reading, the proxy can hold about one HTTP/2 window (`H2_WINDOW`, 8 MB) per
+  browser connection, plus roughly 80 KiB per stalled upload. With an HTTP/1.1
+  upstream that includes connections whose browser has already gone. Allow for
+  that on top of concurrent bound uploads × 64 KiB. This tool sends tiny bodies
+  and does not exercise either path; the body boundary cases live in
+  `test/attestation/test_roundtrip.py`.
 - **Attack templates refresh** every ~20s so their timestamps stay inside the
   drift window and keep tripping their *intended* check.
