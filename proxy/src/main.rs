@@ -5,15 +5,17 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use clap::Parser;
 use pingora_core::listeners::tls::TlsSettings;
+use pingora_core::protocols::http::v2::server::{H2Options, default_h2_options};
 use pingora_core::protocols::Digest;
 use pingora_core::server::configuration::ServerConf;
 use pingora_core::server::Server;
+use pingora_core::services::listening::Service;
 use pingora_core::tls::ssl::{SslAcceptor, SslMethod, SslVerifyMode};
 use pingora_core::upstreams::peer::HttpPeer;
 use pingora_core::Result;
 use pingora_http::RequestHeader;
 use openssl::hash::{Hasher, MessageDigest};
-use pingora_proxy::{http_proxy_service, ProxyHttp, Session};
+use pingora_proxy::{http_proxy_service, HttpProxy, ProxyHttp, Session};
 use tracing::{error, info, warn};
 
 mod attest;
@@ -56,6 +58,36 @@ use upstream_tls::UpstreamTls;
 /// TODO: Revisit this... inspection before streaming should be possible per: https://github.com/cloudflare/pingora/issues/67
 /// Likely to do with how we're holding back headers before streaming as well though.
 const BOUND_BODY_MAX: usize = 64 * 1024;
+
+/// How much upload data a browser may send over HTTP/2 before it waits for the
+/// proxy, both per upload and per connection.
+///
+/// The default of 64 KiB makes uploads slow on high-latency links.  The browser's
+/// side is `network.tcp.sendbuffer` in config/mozilla.cfg, which leaves the size
+/// to the operating system.
+const H2_WINDOW: u32 = 8 * 1024 * 1024;
+
+const UPSTREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+
+fn h2_options() -> H2Options {
+    let mut options = default_h2_options();
+    options
+        .initial_window_size(H2_WINDOW)
+        .initial_connection_window_size(H2_WINDOW);
+    options
+}
+
+/// The proxy service, with `h2_options` applied to the connections it accepts.
+fn proxy_service(
+    conf: &Arc<ServerConf>,
+    proxy: DenBrowserProxy,
+) -> Service<HttpProxy<DenBrowserProxy>> {
+    let mut svc = http_proxy_service(conf, proxy);
+    svc.app_logic_mut()
+        .expect("a new service has its app")
+        .h2_options = Some(h2_options());
+    svc
+}
 
 /// Request header carrying the workstation's machine certificate, base64 DER.
 ///
@@ -159,10 +191,11 @@ impl ProxyHttp for DenBrowserProxy {
     /// The single upstream, over TLS.  Under `cnsa2` and `cnsa1` it speaks
     /// HTTP/1.1; under `legacy`, HTTP/2 if the upstream has it.
     ///
-    /// Beyond the protocol preference and what `UpstreamTls::apply` installs
-    /// (the upstream trust settings, the key-establishment groups of the TLS
-    /// profile and, when configured, this proxy's client certificate),
-    /// `PeerOptions` are left at pingora's defaults.  Two of those
+    /// Beyond the protocol preference, `idle_timeout`, `write_timeout`, and what
+    /// `UpstreamTls::apply` installs (the upstream trust settings, the
+    /// key-establishment groups of the TLS profile and, when configured, this
+    /// proxy's client certificate), `PeerOptions` are left at pingora's
+    /// defaults.  Two of those
     /// defaults changed in pingora 0.9.0 and were accepted deliberately:
     ///
     /// * `http_upstream_request_policy` strips hop-by-hop headers (`Connection`,
@@ -221,6 +254,7 @@ impl ProxyHttp for DenBrowserProxy {
             peer.options.set_http_version(1, 1);
         }
         peer.options.idle_timeout = Some(Duration::from_secs(60));
+        peer.options.write_timeout = Some(UPSTREAM_WRITE_TIMEOUT);
         self.upstream_tls.apply(&mut peer);
         Ok(Box::new(peer))
     }
@@ -243,10 +277,10 @@ impl ProxyHttp for DenBrowserProxy {
     /// Unbound (large-upload) requests: the token carries no body hash, so there
     /// is nothing to verify or buffer.  We commit the nonce here and return
     /// without reading the body, letting pingora stream it straight to the
-    /// upstream (O(1) memory, no size cap).  Origin, replay, timestamp, and
-    /// method/host/path binding are still fully verified before the upstream is
-    /// contacted; only per-body integrity is intentionally skipped for these
-    /// uploads.
+    /// upstream (memory bounded by `H2_WINDOW`, no size cap).  Origin, replay,
+    /// timestamp, and method/host/path binding are still fully verified before
+    /// the upstream is contacted; only per-body integrity is intentionally
+    /// skipped for these uploads.
     ///
     /// Every exit records its decision in `ctx`; `logging` writes the audit line.
     async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
@@ -867,7 +901,7 @@ fn main() {
     );
     server.bootstrap();
 
-    let mut svc = http_proxy_service(&server.configuration, proxy);
+    let mut svc = proxy_service(&server.configuration, proxy);
 
     // TLS-only listener.  Browsers verify the SPKI of `tls_cert` matches
     // a pin baked into the build (the proxy table in DenBrowserAttest.cpp),
@@ -1050,6 +1084,8 @@ mod tests {
         request: Vec<u8>,
         read_pos: usize,
         written: Arc<Mutex<Vec<u8>>>,
+        /// Stay open once `request` is read, instead of reporting EOF.
+        hold_open: bool,
     }
 
     impl AsyncRead for MemSocket {
@@ -1063,6 +1099,8 @@ mod tests {
                 let start = self.read_pos;
                 buf.put_slice(&self.request[start..start + n]);
                 self.read_pos += n;
+            } else if self.hold_open {
+                return Poll::Pending;
             }
             // Exhausted: a clean EOF, as a client that has sent everything.
             Poll::Ready(Ok(()))
@@ -1100,6 +1138,7 @@ mod tests {
             request: request.as_bytes().to_vec(),
             read_pos: 0,
             written: written.clone(),
+            hold_open: false,
         };
         let stream = L4Stream::from(VirtualSocketStream::new(Box::new(socket)));
         let mut session = Session::new_h1(Box::new(stream));
@@ -1141,6 +1180,50 @@ mod tests {
             let decided = proxy.error_while_proxy(&peer, &mut session, error, &mut ctx, true);
             assert_eq!(decided.retry(), retried, "{method}");
         }
+    }
+
+    #[tokio::test]
+    async fn h2_connections_open_with_the_larger_window() {
+        // The client preface and an empty SETTINGS frame.
+        let written = Arc::new(Mutex::new(Vec::new()));
+        let socket = MemSocket {
+            request: b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0".to_vec(),
+            read_pos: 0,
+            written: written.clone(),
+            hold_open: true,
+        };
+        let stream = L4Stream::from(VirtualSocketStream::new(Box::new(socket)));
+        // The options `proxy_service` installs, so this fails if they are missing.
+        let svc = proxy_service(&Arc::new(ServerConf::default()), test_proxy());
+        let mut conn = pingora_core::protocols::http::v2::server::handshake(
+            Box::new(stream),
+            svc.app_logic().unwrap().h2_options.clone(),
+        )
+        .await
+        .unwrap();
+        let waiting = tokio::time::timeout(Duration::from_millis(100), conn.accept()).await;
+        assert!(waiting.is_err(), "no request was sent");
+
+        let sent = written.lock().unwrap().clone();
+        let has = |bytes: &[u8]| sent.windows(bytes.len()).any(|w| w == bytes);
+        // SETTINGS_INITIAL_WINDOW_SIZE, then WINDOW_UPDATE on stream 0 for the
+        // part above the protocol's 65,535-byte starting window.
+        let mut setting = vec![0, 4];
+        setting.extend(H2_WINDOW.to_be_bytes());
+        let mut update = vec![0, 0, 4, 8, 0, 0, 0, 0, 0];
+        update.extend((H2_WINDOW - 65_535).to_be_bytes());
+        assert!(has(&setting), "stream window: {sent:02x?}");
+        assert!(has(&update), "connection window: {sent:02x?}");
+    }
+
+    #[tokio::test]
+    async fn upstream_peer_sets_write_timeout() {
+        let mut proxy = test_proxy();
+        proxy.upstream_host = "127.0.0.1".to_owned();
+        let (mut session, _) = h1_session("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n").await;
+        let mut ctx = RequestAudit::new(false);
+        let peer = proxy.upstream_peer(&mut session, &mut ctx).await.unwrap();
+        assert_eq!(peer.options.write_timeout, Some(UPSTREAM_WRITE_TIMEOUT));
     }
 
     #[test]

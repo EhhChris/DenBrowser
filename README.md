@@ -646,11 +646,30 @@ fronted for an HTTP/1.1-only backend, and vice versa, with nothing to
 configure.  Attestation is protocol-agnostic: over HTTP/2 the host comes from
 `:authority`, which the browser derives from the same URL it signs.  Two things
 differ from HTTP/1.1: an error response such as `403` resets only that stream
-instead of closing the connection, and Pingora's HTTP/2 server defaults apply,
-100 concurrent streams per connection and a 64 KiB request-header list, which
-the attestation token (about 2.4 KB) and the machine certificate header fit
-comfortably.  The HTTP/2 path is covered
+instead of closing the connection, and apart from the upload window below,
+Pingora's HTTP/2 server defaults apply: 100 concurrent streams per connection
+and a 64 KiB request-header list, which the attestation token (about 2.4 KB)
+and the machine certificate header fit comfortably.  The HTTP/2 path is covered
 by `test/attestation/test_roundtrip.py`, which drives it with `curl`.
+
+**Upload speed.**  A connection can only have so much upload data in flight
+before it waits for a reply, so uploads slow down as latency grows.  The smallest
+of three limits sets the speed:
+
+- The proxy's HTTP/2 window (`H2_WINDOW` in `proxy/src/main.rs`), raised to 8 MB.
+- The browser's send buffer (`network.tcp.sendbuffer`), set to 0 so that the
+  operating system sizes it.  Firefox otherwise fixes it at 512 KB on Windows.
+- The proxy host's TCP receive buffer.  On Linux, check the maximum in
+  `net.ipv4.tcp_rmem` (the third number).  At 6 MB, a common default, uploads
+  stopped at about 4 MB in flight; 32 MB was enough for the full window.
+
+**Memory for stalled uploads.**  If the upstream stops reading, the proxy can
+hold about 8 MB of unread upload per browser connection.  With an HTTP/1.1
+upstream it keeps that memory until the upstream reads or closes, even if the
+user cancels the upload or the browser has gone.  The proxy sets a 120-second
+per-write upstream timeout (`UPSTREAM_WRITE_TIMEOUT` in `proxy/src/main.rs`)
+with no read timeout; in Pingora 0.9.1 a write timeout stops further writes
+but still waits for the upstream to respond or close.
 
 **Pingora 0.9.0 behaviour.**  The proxy inherits a few defaults from Pingora
 0.9.0 that were reviewed and accepted as-is:

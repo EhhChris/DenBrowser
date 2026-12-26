@@ -37,10 +37,10 @@ index 5936f8a8d9bd..53728f2a32ee 100644
  ; Remote Settings JSON dumps
  @RESPATH@/browser/defaults/settings
 diff --git a/modules/libpref/Preferences.cpp b/modules/libpref/Preferences.cpp
-index b6200c23171f..9a1ec28dd6ed 100644
+index b6200c23171f..86d7f43e7fc0 100644
 --- a/modules/libpref/Preferences.cpp
 +++ b/modules/libpref/Preferences.cpp
-@@ -3924,6 +3924,554 @@ void Preferences::SetupTelemetryPref() {
+@@ -3924,6 +3924,557 @@ void Preferences::SetupTelemetryPref() {
  
  #endif  // MOZ_WIDGET_ANDROID
  
@@ -50,7 +50,7 @@ index b6200c23171f..9a1ec28dd6ed 100644
 +// Runs before default preference files are read, so their values cannot
 +// replace these locked defaults. Production builds exclude AutoConfig.
 +//
-+// 179 prefs locked.
++// 180 prefs locked.
 +static void SetupDenBrowserLockdown() {
 +  MOZ_ASSERT(XRE_IsParentProcess());
 +  Preferences::SetBool("browser.cache.disk.enable", false,
@@ -233,6 +233,9 @@ index b6200c23171f..9a1ec28dd6ed 100644
 +  Preferences::SetCString("browser.region.network.url", "",
 +                          PrefValueKind::Default);
 +  Preferences::Lock("browser.region.network.url");
++  Preferences::SetInt("network.tcp.sendbuffer", 0,
++                      PrefValueKind::Default);
++  Preferences::Lock("network.tcp.sendbuffer");
 +  Preferences::SetBool("browser.ipProtection.enabled", false,
 +                       PrefValueKind::Default);
 +  Preferences::Lock("browser.ipProtection.enabled");
@@ -595,7 +598,7 @@ index b6200c23171f..9a1ec28dd6ed 100644
  /* static */
  already_AddRefed<Preferences> Preferences::GetInstanceForService() {
    if (sPreferences) {
-@@ -5184,6 +5732,9 @@ nsresult Preferences::InitInitialObjects(bool aIsStartup) {
+@@ -5184,6 +5735,9 @@ nsresult Preferences::InitInitialObjects(bool aIsStartup) {
    // will override the former.
    StaticPrefs::InitAll();
  
