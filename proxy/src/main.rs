@@ -164,6 +164,7 @@ impl DenBrowserProxy {
         if host.is_empty() {
             anyhow::bail!("upstream host is empty in {upstream:?}");
         }
+        upstream_tls.check_host(host)?;
         let port: u16 = port_str.parse()?;
         Ok(Self {
             verifier: Arc::new(verifier),
@@ -208,8 +209,8 @@ impl ProxyHttp for DenBrowserProxy {
     ///   with `request_malformed`; browsers never send such headers.  The
     ///   attestation headers are end-to-end headers this policy never touches —
     ///   `upstream_request_filter` below remains what strips them.
-    /// * `error_while_proxy` (not overridden here) never retries a request
-    ///   whose method is not idempotent: a POST that fails on a reused upstream
+    /// * `error_while_proxy` (overridden below, with this rule kept) never retries a
+    ///   request whose method is not idempotent: a POST that fails on a reused upstream
     ///   connection is answered 502 instead of being replayed from the retry
     ///   buffer.  A transparent replay could deliver a side-effecting request to
     ///   the backend twice, and the browser mints a fresh token per request, so
@@ -571,6 +572,35 @@ impl ProxyHttp for DenBrowserProxy {
             warn!("{why} — the request was not sent");
             pingora_core::Error::explain(UPSTREAM_TLS_PROFILE_ERROR, why).into_up()
         })
+    }
+
+    /// Pingora's default, with one more case that is retried.
+    ///
+    /// An upstream can close an idle connection just as the proxy reuses it.  Pingora
+    /// then sends an idempotent request again on another connection, unless the read
+    /// failed with a TLS error.  Since OpenSSL 4, it does when the upstream closes
+    /// without a `close_notify`, so that is treated like any other closed connection
+    /// as long as the client hasn't been sent any of a response.  A client that goes
+    /// away must not lead to a retry: the upstream already has its request.
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        e: Box<pingora_core::Error>,
+        _ctx: &mut Self::CTX,
+        client_reused: bool,
+    ) -> Box<pingora_core::Error> {
+        let mut e = e.more_context(format!("Peer: {peer}"));
+        if upstream_tls::closed_without_notify(&e) && session.response_written().is_none() {
+            e.retry = pingora_core::RetryType::ReusedOnly;
+        }
+        if !session.req_header().method.is_idempotent() || session.as_ref().retry_buffer_truncated()
+        {
+            e.set_retry(false);
+        } else {
+            e.retry.decide_reuse(client_reused);
+        }
+        e
     }
 
     /// Strip attestation headers from the request forwarded upstream.
@@ -1164,9 +1194,10 @@ mod tests {
 
     #[tokio::test]
     async fn pingora_retries_idempotent_methods_only() {
-        // Decision 1 of the 0.9.0 review: the default `error_while_proxy` is
-        // kept.  A POST that fails on a reused upstream connection must not be
-        // replayed; GET and PUT still get one retry on a fresh connection.
+        // Decision 1 of the 0.9.0 review: the rule of the default
+        // `error_while_proxy` is kept.  A POST that fails on a reused upstream
+        // connection must not be replayed; GET and PUT still get one retry on a
+        // fresh connection.
         let proxy = test_proxy();
         let peer = HttpPeer::new("127.0.0.1:443", true, "upstream.internal".to_owned());
         for (method, retried) in [("GET", true), ("PUT", true), ("POST", false), ("PATCH", false)] {
@@ -1179,6 +1210,68 @@ mod tests {
             let mut ctx = RequestAudit::new(false);
             let decided = proxy.error_while_proxy(&peer, &mut session, error, &mut ctx, true);
             assert_eq!(decided.retry(), retried, "{method}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_without_close_notify_is_retried_like_any_other() {
+        let proxy = test_proxy();
+        let peer = HttpPeer::new("127.0.0.1:443", true, "upstream.internal".to_owned());
+        let closed = "error:0A000126:SSL routines::unexpected eof while reading";
+        let other = "error:0A0000C6:SSL routines::packet length too long";
+        let (upstream, client) =
+            (pingora_core::ErrorSource::Upstream, pingora_core::ErrorSource::Downstream);
+        for (method, reused, answered, side, cause, retried) in [
+            ("GET", true, false, &upstream, closed, true),
+            ("PUT", true, false, &upstream, closed, true),
+            ("GET", true, false, &upstream, other, false),
+            // A new connection that fails like this isn't a leftover idle one.
+            ("GET", false, false, &upstream, closed, false),
+            // The client already has part of a response.
+            ("GET", true, true, &upstream, closed, false),
+            // The client went away while the upstream was working on its request.
+            ("GET", true, false, &client, closed, false),
+            ("PUT", true, false, &client, closed, false),
+            ("POST", true, false, &upstream, closed, false),
+        ] {
+            let request = format!(
+                "{method} / HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n"
+            );
+            let (mut session, _) = h1_session(&request).await;
+            if answered {
+                let header = pingora_http::ResponseHeader::build(200, None).unwrap();
+                session.write_response_header(Box::new(header), false).await.unwrap();
+            }
+            let mut error = pingora_core::Error::because(
+                pingora_core::ErrorType::ReadError,
+                "while reading",
+                std::io::Error::other(cause),
+            );
+            error.esource = side.clone();
+            let mut ctx = RequestAudit::new(false);
+            let decided = proxy.error_while_proxy(&peer, &mut session, error, &mut ctx, reused);
+            assert_eq!(decided.retry(), retried, "{method} {reused} {answered} {side:?} {cause}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_larger_than_the_retry_buffer_is_not_retried() {
+        // Pingora can only send again what it buffered, so the start would be missing.
+        let proxy = test_proxy();
+        let peer = HttpPeer::new("127.0.0.1:443", true, "upstream.internal".to_owned());
+        for (length, retried) in [(BOUND_BODY_MAX, true), (BOUND_BODY_MAX + 1, false)] {
+            let request = format!(
+                "PUT / HTTP/1.1\r\nHost: example.com\r\nContent-Length: {length}\r\n\r\n{}",
+                "a".repeat(length)
+            );
+            let (mut session, _) = h1_session(&request).await;
+            session.enable_retry_buffering();
+            while session.read_request_body().await.unwrap().is_some() {}
+            let mut error = pingora_core::Error::new_up(pingora_core::ErrorType::ReadError);
+            error.retry = pingora_core::RetryType::ReusedOnly;
+            let mut ctx = RequestAudit::new(false);
+            let decided = proxy.error_while_proxy(&peer, &mut session, error, &mut ctx, true);
+            assert_eq!(decided.retry(), retried, "{length} bytes");
         }
     }
 
@@ -1514,17 +1607,19 @@ mod tests {
     #[test]
     fn ipv6_upstream_brackets_are_parsed_and_malformed_brackets_rejected() {
         let verifier = Verifier::from_pem(&attest_key().0).unwrap();
-        let p = DenBrowserProxy::new(
-            verifier,
-            "[::1]:8443",
-            default_upstream_tls(),
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+        // An IPv6 address needs the host name check off (see `check_host`).
+        let cfg = config::ProxyConfig {
+            upstream_skip_hostname_verification: true,
+            ..config::ProxyConfig::default()
+        };
+        let unchecked = UpstreamTls::from_config(&cfg, &test_support::any_key(), false).unwrap();
+        let p = DenBrowserProxy::new(verifier, "[::1]:8443", unchecked, None, None, None).unwrap();
         assert_eq!(p.upstream_host, "::1");
         assert_eq!(p.upstream_port, 8443);
+        let verifier = Verifier::from_pem(&attest_key().0).unwrap();
+        let checked =
+            DenBrowserProxy::new(verifier, "[::1]:8443", default_upstream_tls(), None, None, None);
+        assert_eq!(checked.is_err(), openssl::version::number() >= 0x4000_0000);
 
         for bad in ["[::1:8443", "::1]:8443", "[]:8443"] {
             let verifier = Verifier::from_pem(&attest_key().0).unwrap();

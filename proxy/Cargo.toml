@@ -1,6 +1,6 @@
 [package]
 name = "denbrowser-proxy"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 
 [[bin]]
@@ -23,15 +23,18 @@ globset = "0.4"
 ipnet   = "2"
 
 # Used for the attestation crypto, and for `stack`, which `pingora-openssl` does
-# not re-export. Needs 0.10.79 or later for `KeyType`, `PKeyRef::is_a` and
-# `private_key_from_seed`. `vendored` builds OpenSSL from source and links it
-# statically, so its security fixes arrive only by updating `openssl-src` in
-# Cargo.lock. `build.rs` checks that it is 3.5 or later.
-openssl = { version = "0.10.79", features = ["vendored"] }
+# not re-export. `vendored` builds OpenSSL from source and links it statically, so
+# its security fixes arrive only by updating `openssl-src` in Cargo.lock, with
+# `cargo update -p openssl-src`. That crate follows only the newest 4.x release and
+# can lag behind it, so compare the OpenSSL version after the `+` with
+# https://openssl-library.org/news/vulnerabilities/. `build.rs` refuses anything
+# older than 3.5, and a vendored 4.1.0.
+openssl = { version = "0.10.83", features = ["vendored"] }
 
 # `kem.rs` calls OpenSSL's KEM functions through `openssl-sys`, and needs
-# `foreign-types` to get at the raw `EVP_PKEY_CTX`.
-openssl-sys   = "0.9.115"
+# `foreign-types` to get at the raw `EVP_PKEY_CTX`. `openssl-sys` 0.9.119 is the
+# first version whose `vendored` feature builds OpenSSL 4.
+openssl-sys   = "0.9.119"
 foreign-types = "0.3"
 zeroize       = "1"
 

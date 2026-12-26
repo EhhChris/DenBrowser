@@ -707,6 +707,18 @@ mod tests {
     }
 
     #[test]
+    fn a_common_name_is_not_cut_at_a_nul_byte() {
+        // Cut there, this certificate would pass for ws-1's.
+        let ca = make_ca("Test Machine CA");
+        let v = verifier(&ca, &[]);
+        let leaf = make_leaf("ws-1\0.example.com", &ca);
+        assert!(matches!(
+            v.verify_cert(&b64(&leaf)),
+            Err(MachineError::UnsafeCommonName)
+        ));
+    }
+
+    #[test]
     fn allowlist_globs_gate_the_hostname() {
         let ca = make_ca("Test Machine CA");
         let v = verifier(&ca, &["ws-*.corp.example.com", "kiosk-*.corp.example.com"]);
