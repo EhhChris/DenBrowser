@@ -79,8 +79,7 @@ impl ClientCert {
             .subject_name()
             .entries_by_nid(Nid::COMMONNAME)
             .next()
-            .and_then(|e| e.data().as_utf8().ok())
-            .map(|s| s.to_string());
+            .and_then(|e| e.data().to_string().ok());
 
         let san_dns = cert
             .subject_alt_names()
@@ -120,8 +119,8 @@ pub fn distinguished_name(name: &X509NameRef) -> String {
             _ => out.push_str(&object.to_string()),
         }
         out.push('=');
-        let value = match entry.data().as_utf8() {
-            Ok(utf8) => utf8.to_string(),
+        let value = match entry.data().to_string() {
+            Ok(text) => text,
             Err(_) => String::from_utf8_lossy(entry.data().as_slice()).into_owned(),
         };
         escape_dn_value(&value, &mut out);
@@ -284,6 +283,12 @@ mod tests {
         // break a line in whatever renders the DN.
         let n = name(&[("CN", "ws-1\naccepted")]);
         assert_eq!(distinguished_name(&n), r"CN=ws-1\0Aaccepted");
+    }
+
+    #[test]
+    fn dn_is_not_cut_at_a_nul_byte() {
+        let n = name(&[("CN", "alice\0.example.com")]);
+        assert_eq!(distinguished_name(&n), r"CN=alice\00.example.com");
     }
 
     #[test]
