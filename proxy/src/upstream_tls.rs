@@ -46,11 +46,13 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use openssl::nid::Nid;
+use openssl::ssl::{Ssl, SslContextBuilder, SslMethod};
 use openssl::stack::Stack;
 use openssl::x509::store::X509StoreBuilder;
 use openssl::x509::verify::X509VerifyFlags;
 use openssl::x509::{X509PurposeId, X509StoreContext};
 use pingora_core::protocols::tls::{CaType, SslDigest};
+use pingora_core::tls::ext::add_host;
 use pingora_core::tls::pkey::{Id, PKey, PKeyRef, Private};
 use pingora_core::tls::x509::X509;
 use pingora_core::upstreams::peer::HttpPeer;
@@ -202,6 +204,28 @@ impl UpstreamTls {
         peer.options.curves = groups(self.profile).map(Cow::Borrowed);
     }
 
+    /// Refuse a host that OpenSSL can't look for in a certificate, because every
+    /// request would fail.  Pingora 0.9.1 panics on some of them.
+    pub fn check_host(&self, host: &str) -> anyhow::Result<()> {
+        if self.insecure || !self.verify_hostname {
+            return Ok(());
+        }
+        let failed = |e| anyhow::anyhow!("cannot check the host in [proxy].upstream: {e}");
+        let context = SslContextBuilder::new(SslMethod::tls()).map_err(failed)?.build();
+        let mut ssl = Ssl::new(&context).map_err(failed)?;
+        for name in [Some(host.to_owned()), hyphenated(host)].iter().flatten() {
+            if add_host(ssl.param_mut(), name).is_err() {
+                anyhow::bail!(
+                    "OpenSSL cannot check the [proxy].upstream host {host:?} against a \
+                     certificate, so every request would fail — use a valid DNS name of at \
+                     least two characters, without a trailing dot, whose labels don't start or \
+                     end with '-' or '_', or set [proxy].upstream_skip_hostname_verification"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Check what a connection negotiated against the profile.  `None` means it
     /// has no TLS, which only `legacy` allows.
     pub fn check(&self, tls: Option<&SslDigest>) -> Result<(), String> {
@@ -218,6 +242,24 @@ impl UpstreamTls {
             profile.name()
         ))
     }
+}
+
+/// The other name Pingora looks for when the first label of `host` has a `_`: the
+/// same with `-` in its place.  Pingora's own function for this is private.
+fn hyphenated(host: &str) -> Option<String> {
+    let (first, rest) = host.split_once('.')?;
+    (first.contains('_') && rest.contains('.'))
+        .then(|| format!("{}.{rest}", first.replace('_', "-")))
+}
+
+/// Whether `e` says that the upstream closed the connection without a TLS
+/// `close_notify`, which OpenSSL 4 reports as a TLS error.  This goes by the text,
+/// because over HTTP/2 nothing else is left of OpenSSL's error.  The text is the
+/// same when a client does it, so the side has to be checked too.
+pub fn closed_without_notify(e: &pingora_core::Error) -> bool {
+    e.esource() == &pingora_core::ErrorSource::Upstream
+        && e.etype() == &pingora_core::ErrorType::ReadError
+        && e.to_string().contains("unexpected eof while reading")
 }
 
 fn upstream_sigalg_supports_key(key: &PKeyRef<Private>) -> bool {
@@ -856,6 +898,81 @@ mod tests {
             ..cfg
         };
         assert!(UpstreamTls::from_config(&cfg, &unused_key(), false).is_ok());
+    }
+
+    /// OpenSSL 4 is stricter than OpenSSL 3, which a build can still use, about host
+    /// names and about connections that end without a `close_notify`.
+    fn openssl_4() -> bool {
+        openssl::version::number() >= 0x4000_0000
+    }
+
+    #[test]
+    fn a_host_openssl_cannot_check_is_refused_unless_the_check_is_off() {
+        let with = |skip, insecure| {
+            let cfg = ProxyConfig {
+                upstream_skip_hostname_verification: skip,
+                ..ProxyConfig::default()
+            };
+            UpstreamTls::from_config(&cfg, &unused_key(), insecure).unwrap()
+        };
+        let checking = with(false, false);
+        for host in [
+            "app-backend.partner-a.internal",
+            "my_app.partner-a.internal",
+            "_app.internal",
+            "localhost",
+            "10.0.4.17",
+        ] {
+            checking.check_host(host).unwrap_or_else(|e| panic!("{host}: {e}"));
+        }
+        for host in ["_app.partner-a.internal", "app_.partner-a.internal", "a", "::1", "app.internal."] {
+            let verdict = checking.check_host(host).map_err(|e| e.to_string());
+            assert_eq!(verdict.is_err(), openssl_4(), "{host}: {verdict:?}");
+            if let Err(error) = verdict {
+                assert!(error.contains("[proxy].upstream host"), "{error}");
+                assert!(error.contains(&format!("{host:?}")), "{error}");
+            }
+            with(true, false).check_host(host).unwrap();
+            with(false, true).check_host(host).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_without_close_notify_is_recognised() {
+        let ca = certificate("Private CA", None);
+        let leaf = certificate(HOSTNAME, Some(&ca));
+        for notify in [true, false] {
+            let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            cnsa2_upstream(&mut acceptor);
+            acceptor.set_certificate(&leaf.0).unwrap();
+            acceptor.set_private_key(&leaf.1).unwrap();
+            let acceptor = acceptor.build();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let mut stream = acceptor.accept(listener.accept().unwrap().0).unwrap();
+                if notify {
+                    stream.shutdown().unwrap();
+                }
+            });
+
+            let mut stream = open(&trust(&[&ca.0], false), address, None).await.unwrap();
+            let read = timeout(TIMEOUT, stream.read(&mut [0u8; 1])).await.unwrap();
+            server.join().unwrap();
+            // OpenSSL 3 reports the end of the connection either way.
+            assert_eq!(read.is_err(), !notify && openssl_4(), "{read:?}");
+            if let Err(e) = read {
+                let context = "while reading response headers";
+                let error = pingora_core::Error::because(
+                    pingora_core::ErrorType::ReadError,
+                    context,
+                    e,
+                );
+                let error = error.into_up();
+                assert!(closed_without_notify(&error), "{error}");
+                assert!(!closed_without_notify(&error.into_down()));
+            }
+        }
     }
 
     #[test]

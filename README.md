@@ -461,6 +461,15 @@ Pingora 0.9.1 causes three limitations:
 - No profile covers the algorithm the upstream signs with. Pingora asks for SHA-256
   first, so an upstream that should use SHA-384 has to enforce that itself.
 
+OpenSSL 4 causes two more, depending on how the upstream closes connections:
+
+- A response with neither a `Content-Length` nor chunked encoding ends when the
+  connection does. If the upstream closes it without a TLS `close_notify`, the
+  proxy treats the response as cut off and aborts it.
+- An upstream can refuse an upload before it has read all of it. If it then closes
+  the connection at once, its answer can be lost, and the browser gets a `502`.
+  nginx isn't affected, because it goes on reading for a while before it closes.
+
 Upstream certificate and hostname verification are enabled by default, using
 Pingora/OpenSSL's system CA trust store. To trust a private upstream CA, set
 `upstream_ca` in `[proxy]`:
@@ -504,6 +513,11 @@ certificate issued by a trusted CA is accepted as the upstream, so pair it with
 a private `upstream_ca`: under the system trust store a certificate from any
 public CA would be accepted. The proxy logs a warning saying which at every
 start.
+
+With the check on, the proxy doesn't start if OpenSSL can't look for the host in a
+certificate. That is the case for an IPv6 address, a one-character name, a trailing
+dot, and a label that starts or ends with a hyphen. `_app.partner-a.internal` fails
+too, because Pingora also looks for it with a hyphen in place of the underscore.
 
 By default the proxy offers the upstream no client certificate. An upstream that
 requires one at the handshake (Apache `SSLVerifyClient require`, nginx
